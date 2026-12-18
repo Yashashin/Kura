@@ -39,6 +39,7 @@ namespace
 		// boxes held by then, so the preview could show A and import B.
 		FString ScannedFolder;
 		FString ScannedCategory;
+		FString ScannedBinding;
 	};
 
 	FString FieldValue(const TSharedRef<SEditableTextBox>& Box)
@@ -379,6 +380,10 @@ void KuraPbrImporter::RunFlow(TSharedPtr<const SWidget> ModalParent)
 						State->bStale = false;
 						State->ScannedFolder = Folder;
 						State->ScannedCategory = Category;
+						// What this scan showed (FIX-023 review 17): Import passes
+						// it back and Python refuses if a fresh scan differs.
+						State->ScannedBinding.Reset();
+						Result->TryGetStringField(TEXT("binding"), State->ScannedBinding);
 						return FReply::Handled();
 					})
 				]
@@ -440,11 +445,12 @@ void KuraPbrImporter::RunFlow(TSharedPtr<const SWidget> ModalParent)
 								ModalParent);
 							return FReply::Handled();
 						}
-						const FString Statement = FString::Printf(TEXT("pbr_commit('%s', '%s', '%s', %s)"),
+						const FString Statement = FString::Printf(TEXT("pbr_commit('%s', '%s', '%s', %s, '%s')"),
 							*KuraPython::EscapePyStr(State->ScannedFolder),
 							*KuraPython::EscapePyStr(State->ScannedCategory),
 							*KuraPython::EscapePyStr(MasterBox->GetText().ToString().TrimStartAndEnd()),
-							State->bFlipGreen ? TEXT("True") : TEXT("False"));
+							State->bFlipGreen ? TEXT("True") : TEXT("False"),
+							*KuraPython::EscapePyStr(State->ScannedBinding));
 						const TSharedPtr<FJsonObject> Result = KuraPython::Call(Statement);
 						if (!Result.IsValid())
 						{

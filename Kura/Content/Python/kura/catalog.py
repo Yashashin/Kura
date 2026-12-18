@@ -288,7 +288,23 @@ def _order(value):
         return 0
 
 
+@library.locked
 def save(doc):
+    if not os.path.exists(config.COLLECTIONS_FILE):
+        # Missing file but entries still filed: the tree was lost, not never
+        # made. Writing a fresh one would turn every old id stale, and the
+        # next Verify would unfile them for good (FIX-023 review 10). A new,
+        # never-filed library still creates its tree here, and so does a
+        # restoration: a tree naming every id the entries carry.
+        ids = {c["id"] for c in doc["collections"]}
+        filed = next((m["package"] for m in store.iter_metas()
+                      if set(m.get("collections", [])) - ids), None)
+        if filed:
+            raise CatalogError(
+                "The collections file is missing but assets are still filed "
+                "in collections (e.g. %s) - Kura did not create a new one. "
+                "Restore %s from a backup, then try again."
+                % (filed, config.COLLECTIONS_FILE))
     os.makedirs(os.path.dirname(config.COLLECTIONS_FILE), exist_ok=True)
     payload = {
         "schema_version": CATALOG_SCHEMA_VERSION,
@@ -436,6 +452,7 @@ def _require(items, cid):
     return c
 
 
+@library.locked
 def create(name, parent=""):
     """Add a collection under `parent` ("" = top level). Returns its new id."""
     store.require_library_root()
@@ -456,6 +473,7 @@ def create(name, parent=""):
     return {"ok": True, "id": cid, "name": name, "parent": parent}
 
 
+@library.locked
 def ensure_paths(paths, dry_run=False):
     """Find-or-create every collection named by a full path (SPEC F7 import).
 
@@ -524,6 +542,7 @@ def seed_default_tree():
     return {"ok": True, "seeded": True, "created": len(result["created"])}
 
 
+@library.locked
 def rename(cid, name):
     doc = load(strict=True)
     items = doc["collections"]
@@ -533,6 +552,7 @@ def rename(cid, name):
     return {"ok": True, "id": c["id"], "name": c["name"]}
 
 
+@library.locked
 def move(cid, parent="", order=None):
     """Re-parent and/or re-order a collection. Moving a node into its own
     subtree would detach that subtree from the root, so it is refused."""
@@ -560,6 +580,7 @@ def move(cid, parent="", order=None):
     return {"ok": True, "id": c["id"], "parent": parent}
 
 
+@library.locked
 def delete(cid):
     """Remove a collection and everything nested under it.
 
@@ -621,6 +642,7 @@ def _strip_ids(cids, metas):
 # Membership
 # ---------------------------------------------------------------------------
 
+@library.locked
 def assign(packages, cid, add=True):
     """Add or remove entries' membership in one collection (SPEC F8).
 
@@ -672,15 +694,18 @@ def members(cid):
     entry whose root flag was unset keeps its ids, but is not a member."""
     items = load()["collections"]
     _require(items, cid)
-    out = []
+    # One lookup for the whole subtree (PERF-024): the root-member map
+    # list_tree() already uses, instead of a connection per node and a
+    # list-membership test per package.
+    memberships = library.collection_memberships()
+    out = set()
     for one in _descendants(items, str(cid)):
-        for pkg in library.packages_in_collection(one, roots_only=True):
-            if pkg not in out:
-                out.append(pkg)
+        out |= memberships.get(one, set())
     return sorted(out)
 
 
-def prune_unknown():
+@library.locked
+def prune_unknown(metas=None):
     """Drop membership ids that no longer name a collection (F4 Verify
     Library). Cheap self-heal for hand-edited files and interrupted deletes.
 
@@ -689,9 +714,14 @@ def prune_unknown():
     memberships, which is the same loss seen from the other side: the ids in
     the metas are then the only record of the filing, and clearing them made
     restoring collections.json from a backup useless (review 02,
-    2026-11-21)."""
+    2026-11-21).
+
+    metas (PERF-024): the caller's complete Meta walk - Verify's - instead
+    of walking again. A dict is updated only after its meta was saved, so
+    the caller's view never runs ahead of the disk."""
     known = {c["id"] for c in load(strict=True)["collections"]}
-    metas = list(store.iter_metas())
+    from_caller = metas is not None
+    metas = list(store.iter_metas()) if metas is None else metas
     if not os.path.isfile(config.COLLECTIONS_FILE) and any(
             m.get("collections") for m in metas):
         raise _damaged("the file is missing, but entries are still filed")
@@ -702,7 +732,17 @@ def prune_unknown():
         current = meta.get("collections", [])
         kept = [c for c in current if c in known]
         if len(kept) != len(current):
+            if from_caller:
+                # The caller's walk may predate a hand edit: write only over
+                # exactly the meta it read, else stop (the caller's pending
+                # mark makes the next graph read rebuild from the disk).
+                on_disk = store.load_meta(meta["package"])
+                if on_disk != meta:
+                    raise RuntimeError(
+                        "%s: its metadata changed while Verify Library was "
+                        "running - nothing was overwritten. Run Verify "
+                        "Library again." % meta["package"])
+            store.save_meta(dict(meta, collections=kept))
             meta["collections"] = kept
-            store.save_meta(meta)
             fixed.append(meta["package"])
     return fixed

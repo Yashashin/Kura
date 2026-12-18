@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Widgets/Input/SComboBox.h"
 
 class FJsonObject;
 class SWidget;
@@ -17,6 +18,13 @@ struct FKuraPreviewRow
 	bool bSelected = false;
 	TArray<FString> Referrers; // ingest conflicts: affected library referrers
 	TSharedPtr<FString> Decision; // conflicts only; one of the dialog's options
+	/** The row's combo while it is on screen (FIX-023 review 03). Bulk
+	 *  "… All" sets the combo's own selection through this, not only
+	 *  Decision - otherwise picking the old value again is a re-select the
+	 *  combo ignores, and Confirm still sends the bulk choice. Weak: the list
+	 *  owns the widget; a row scrolled or filtered out is regenerated from
+	 *  Decision. */
+	TWeakPtr<SComboBox<TSharedPtr<FString>>> Combo;
 };
 
 /** Library workflows shared by the browser panel and the Content Browser

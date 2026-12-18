@@ -226,7 +226,7 @@ TSharedRef<SWidget> SKuraBrowser::MakeToolbar()
 	return SNew(SHorizontalBox)
 	+ SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center)
 	[
-		SNew(SSearchBox)
+		SAssignNew(SearchBox, SSearchBox)
 		.HintText(LOCTEXT("SearchHint", "Search name, path, tags, notes..."))
 		.ToolTipText(LOCTEXT("SearchTip", "Searches within the current tab and left-column selection"))
 		.OnTextChanged_Lambda([this](const FText& NewText)
@@ -1397,7 +1397,42 @@ void SKuraBrowser::RefreshFromDisk(bool bForceFullReload)
 	// deleted files are picked up by the walk either way.
 	TArray<TSharedPtr<FKuraEntry>> Previous = MoveTemp(AllEntries);
 	int32 Unreadable = 0;
-	AllEntries = KuraLibrary::LoadEntries(bForceFullReload ? nullptr : &Previous, &Unreadable);
+	// Pin the library these entries come from (FIX-023 review 01): every
+	// later bridge call - notes, delete, restore, Clear All, collections,
+	// their modal confirmations, Send - is refused by Python if the config
+	// has since moved to another library, until this panel refreshes.
+	// One read of the settings: the same root / prefix are loaded AND pinned
+	// (C review 1), and entries from another library or prefix are never
+	// carried over as "unchanged".
+	const FString PinnedRoot = KuraLibrary::GetLibraryRoot();
+	const FString PinnedPrefix = KuraLibrary::GetLibPrefix();
+	const bool bSameLibrary = PinnedRoot == LoadedRoot && PinnedPrefix == LoadedPrefix;
+	AllEntries = KuraLibrary::LoadEntries(
+		(bForceFullReload || !bSameLibrary) ? nullptr : &Previous, &Unreadable,
+		PinnedRoot, PinnedPrefix);
+	LoadedRoot = PinnedRoot;
+	LoadedPrefix = PinnedPrefix;
+	const TSharedPtr<FJsonObject> Pin = KuraPython::Call(FString::Printf(
+		TEXT("pin_library('%s', '%s')"),
+		*KuraPython::EscapePyStr(PinnedRoot), *KuraPython::EscapePyStr(PinnedPrefix)));
+	bool bPinned = false, bMatches = false;
+	if (Pin.IsValid())
+	{
+		Pin->TryGetBoolField(TEXT("ok"), bPinned);
+		Pin->TryGetBoolField(TEXT("matches"), bMatches);
+	}
+	if (!bPinned || !bMatches)
+	{
+		// Python sees other settings than this read (changed mid-refresh,
+		// or unreadable). Showing these entries would offer actions on a
+		// library the bridges will not act on - or, without a pin, on the
+		// wrong one - so none are shown until a refresh agrees (C review 2).
+		AllEntries.Reset();
+		LoadedRoot.Reset();
+		LoadedPrefix.Reset();
+		KuraActions::Notify(false, LOCTEXT("PinMismatch",
+			"Kura: the library settings changed or cannot be read - fix them in Settings or refresh the panel; nothing is listed until then"));
+	}
 	Previous.Reset();
 	// Entries whose meta is damaged are in the library but cannot be listed.
 	// Say so once per change in their number - every refresh would nag, and
@@ -1406,7 +1441,7 @@ void SKuraBrowser::RefreshFromDisk(bool bForceFullReload)
 	{
 		KuraActions::Notify(false, FText::Format(
 			LOCTEXT("UnreadableMeta",
-				"Kura: {0} library {0}|plural(one=entry has,other=entries have) damaged metadata and {0}|plural(one=is,other=are) hidden - run Verify Library to list {0}|plural(one=it,other=them)"),
+				"Kura: {0} library {0}|plural(one=entry has,other=entries have) damaged metadata and {0}|plural(one=is,other=are) hidden - run Verify Library to list {0}|plural(one=it,other=them), then restore the .json from a backup"),
 			Unreadable));
 	}
 	UnreadableMetaNotified = Unreadable;
@@ -1964,6 +1999,46 @@ void SKuraBrowser::SelectEntryByPackage(const FString& Package, bool bShowFolder
 	SelectedFolder = (*Found)->Folder;
 	SelectFolderInTree(SelectedFolder);
 	ApplyFilter();
+	// The jump must land on a tile the user can see (FIX-023 review 21). A
+	// search, tag filter or the Collections grid (roots in collections only)
+	// can still hide it: clear those, fall back to the Folders view, and say
+	// what changed - never select an entry outside the grid in silence.
+	if (!FilteredEntries.Contains(*Found))
+	{
+		TArray<FString> Changed;
+		if (!SearchText.IsEmpty())
+		{
+			if (SearchBox.IsValid())
+			{
+				SearchBox->SetText(FText::GetEmpty());
+			}
+			SearchText.Empty();
+			bSearchPending = false;
+			Changed.Add(TEXT("search cleared"));
+		}
+		if (ActiveTags.Num() > 0)
+		{
+			ActiveTags.Empty();
+			Changed.Add(TEXT("tag filter cleared"));
+		}
+		if (bCollectionsView)
+		{
+			bCollectionsView = false;
+			Changed.Add(TEXT("switched to Folders"));
+		}
+		SelectFolderInTree(SelectedFolder);
+		ApplyFilter();
+		const bool bVisible = FilteredEntries.Contains(*Found);
+		KuraActions::Notify(bVisible, bVisible
+			? FText::Format(LOCTEXT("JumpWidened", "Kura: showing {0} ({1})"),
+				FText::FromString((*Found)->Name), FText::FromString(FString::Join(Changed, TEXT(", "))))
+			: FText::Format(LOCTEXT("JumpHidden", "Kura: {0} cannot be shown in the grid with the current view"),
+				FText::FromString((*Found)->Name)));
+		if (!bVisible)
+		{
+			return;
+		}
+	}
 	Selected = *Found;
 	if (TileView.IsValid())
 	{
@@ -3164,15 +3239,83 @@ void SKuraBrowser::ShowSettingsDialog()
 						Numbers.Add(TEXT("tile_size"), NewTileSize);
 						Numbers.Add(TEXT("show_dependencies"),
 							ShowDepsBox->IsChecked() ? 1.0 : 0.0);
-						bool bOk = KuraLibrary::SaveConfig(Fields, Numbers);
+						// Validate the candidate root + prefix BEFORE anything is
+						// written (FIX-023 C review 2): relative / drive-relative
+						// paths, a file, an unwritable folder or a malformed prefix
+						// never reach config.json. A folder that does not exist yet
+						// is allowed and is NOT created - Settings never sets a
+						// library up; the panel then shows the missing-root state.
+						FString RootError;
+						if (!KuraLibrary::ValidateLibraryRoot(Fields[TEXT("library_root")], RootError))
+						{
+							KuraActions::ShowErrorsDialog(LOCTEXT("CfgInvalid", "Kura - Settings"),
+								{ RootError }, WeakWindow.Pin());
+							return FReply::Handled();
+						}
+						const TSharedPtr<FJsonObject> Check = KuraPython::Call(FString::Printf(
+							TEXT("validate_settings('%s', '%s')"),
+							*KuraPython::EscapePyStr(Fields[TEXT("library_root")]),
+							*KuraPython::EscapePyStr(Fields[TEXT("lib_prefix")])));
+						bool bValid = false;
+						if (Check.IsValid())
+						{
+							Check->TryGetBoolField(TEXT("ok"), bValid);
+						}
+						if (!bValid)
+						{
+							TArray<FString> Problems;
+							const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
+							if (Check.IsValid() && Check->TryGetArrayField(TEXT("errors"), Arr))
+							{
+								for (const TSharedPtr<FJsonValue>& V : *Arr)
+								{
+									Problems.Add(V->AsString());
+								}
+							}
+							if (Problems.Num() == 0)
+							{
+								Problems.Add(TEXT("The settings could not be checked - see Output Log. Nothing was saved."));
+							}
+							KuraActions::ShowErrorsDialog(LOCTEXT("CfgInvalid", "Kura - Settings"),
+								Problems, WeakWindow.Pin());
+							return FReply::Handled();
+						}
+						// Saved atomically; if Python cannot reload it, the previous
+						// file is put back - and a failed put-back is said as such.
+						FString Before;
+						bool bExisted = false;
+						bool bOk = KuraLibrary::ReadConfigText(Before, bExisted)
+							&& KuraLibrary::SaveConfig(Fields, Numbers);
+						bool bRollbackFailed = false;
 						if (bOk)
 						{
 							const TSharedPtr<FJsonObject> Result = KuraPython::Call(TEXT("reload_config()"));
-							bOk = Result.IsValid();
+							bool bReloaded = false;
+							if (Result.IsValid())
+							{
+								Result->TryGetBoolField(TEXT("ok"), bReloaded);
+							}
+							if (!bReloaded)
+							{
+								bRollbackFailed = !KuraLibrary::RestoreConfigText(Before, bExisted);
+								KuraPython::Call(TEXT("reload_config()"));
+								bOk = false;
+							}
+						}
+						if (bRollbackFailed)
+						{
+							KuraActions::ShowErrorsDialog(LOCTEXT("CfgRollbackFailed", "Kura - Settings"),
+								{ FString::Printf(TEXT(
+									"The new settings could not be loaded, and putting the previous "
+									"settings back also failed. %s may now hold the new values - check "
+									"it, or fix it in Settings, before using Kura."),
+									*KuraLibrary::GetConfigFilePath()) }, WeakWindow.Pin());
 						}
 						KuraActions::Notify(bOk, bOk
 							? LOCTEXT("CfgSaved", "Kura: settings saved")
-							: LOCTEXT("CfgFailed", "Kura: saving settings failed"));
+							: (bRollbackFailed
+								? LOCTEXT("CfgFailedRollback", "Kura: saving settings failed and the previous settings could not be restored")
+								: LOCTEXT("CfgFailed", "Kura: saving settings failed - the previous settings were kept")));
 						if (bOk)
 						{
 							// keep the dialog (and its values) open on failure

@@ -67,6 +67,12 @@ private:
 	 *  (ApplyFilter writes it). Turns a blank grid into an explanation. */
 	int32 ScopeCountOtherTabs = 0;
 	FString SearchText;
+	/** The toolbar's search box, so a jump can clear it when the search
+	 *  would hide the target (FIX-023 review 21). */
+	TSharedPtr<class SSearchBox> SearchBox;
+	/** Library the current AllEntries came from (and Python is pinned to). */
+	FString LoadedRoot;
+	FString LoadedPrefix;
 	/** Filtering runs once the typing pauses, not per keystroke: at library
 	 *  scale a pass costs more than the gap between two keys, so without this
 	 *  the box lags a word behind the user (2026-08-20). */

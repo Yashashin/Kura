@@ -37,6 +37,7 @@ def preview(packages, force_version=False):
     cur = _version_tuple(engine_version())
     needs = {}  # plugin -> entries that need it in this project (SPEC F9)
     items = []
+    rows = []  # what the binding fingerprints (FIX-023 review 02)
     with progress.Reporter("Kura: checking the project against the library") as report:
         for idx, pkg in enumerate(closure, 1):
             report(idx, len(closure), pkg)
@@ -57,12 +58,16 @@ def preview(packages, force_version=False):
                     % (pkg, meta["engine_version"], engine_version()))
                 continue
             dst = package_to_file(pkg)
-            if not os.path.isfile(dst):
+            project_sha = (store.sha256_of(dst) if os.path.isfile(dst)
+                           else None)
+            if project_sha is None:
                 status = "new"
-            elif store.sha256_of(dst) == meta["sha256"]:
+            elif project_sha == meta["sha256"]:
                 status = "same"
             else:
                 status = "conflict"
+            rows.append([pkg, status, meta["sha256"], meta["size"],
+                         project_sha, pkg in picked])  # + what was picked
             items.append({
                 "package": pkg,
                 "class": meta["class"],
@@ -70,13 +75,20 @@ def preview(packages, force_version=False):
                 "status": status,
                 "size": meta["size"],
                 "engine_version": meta["engine_version"],
+                "sha256": meta["sha256"],
+                "project_sha256": project_sha,
             })
     # Not part of the force escape hatch: an asset whose plugin is off cannot
     # be opened at all, unlike one a little newer than this engine.
     errors += pcg.missing_plugin_errors(needs)
     if errors:
         return {"ok": False, "errors": errors, "items": []}
-    return {"ok": True, "errors": [], "items": items}
+    return {"ok": True, "errors": [], "items": items,
+            "binding": store.binding_of("import", force_version, rows)}
+
+
+def _stage_copy(src, final):
+    return store.stage_copy(src, final)
 
 
 def _loaded(packages):
@@ -124,7 +136,8 @@ def _reload(packages):
                ", ".join(failed))]
 
 
-def commit(packages, decisions=None, force_version=False):
+@library.locked  # no library writer between the compare and the copy
+def commit(packages, decisions=None, force_version=False, binding=None):
     """Copy the closure into the project (F3 3-4).
 
     decisions: {package: "overwrite" | "keep"} for every conflict item.
@@ -141,6 +154,12 @@ def commit(packages, decisions=None, force_version=False):
     if not p["ok"]:
         return {"ok": False, "errors": p["errors"], "copied": [], "skipped": [],
                 "kept": [], "roots": []}
+    # The dialog's decisions were made against its preview: if any version,
+    # status or member changed since, they no longer mean what the user saw
+    # (FIX-023 review 02). One-shot callers pass no binding.
+    if binding is not None and binding != p["binding"]:
+        return {"ok": False, "stale": True, "copied": [], "skipped": [],
+                "kept": [], "roots": [], "errors": [store.STALE_MESSAGE]}
 
     conflicts = [i["package"] for i in p["items"] if i["status"] == "conflict"]
     undecided = [c for c in conflicts
@@ -188,6 +207,12 @@ def commit(packages, decisions=None, force_version=False):
     # Stage first: copy every library file next to its destination, so a
     # copy failure (lock, network drive, disk full) aborts before any
     # project file is overwritten - no half-updated dependency closure.
+    # Each staging file is private (unique name, created by us), and its
+    # bytes are checked against the library meta before anything is
+    # published: a library file that drifted since its meta was written
+    # never reaches the project as a "successful" import (review 04 / 05).
+    expected = {i["package"]: i for i in p["items"]}
+    status = {pkg: expected[pkg]["status"] for pkg in to_copy}
     staged = []  # tmp paths, parallel to to_copy
     try:
         with progress.Reporter("Kura: copying assets into the project") as report:
@@ -195,10 +220,19 @@ def commit(packages, decisions=None, force_version=False):
                 report(idx, len(to_copy), pkg)
                 dst = package_to_file(pkg)
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
-                tmp = dst + ".kura-staging"
+                tmp = _stage_copy(store.tree_file(pkg), dst)
                 staged.append(tmp)
-                shutil.copy2(store.tree_file(pkg), tmp)
-    except OSError as e:
+                # Against the digest the preview compared, not a meta read
+                # now: a library file AND meta replaced in between must not
+                # pass as what the user confirmed (B review 1).
+                want = expected[pkg]
+                if (os.path.getsize(tmp) != want["size"]
+                        or store.sha256_of(tmp) != want["sha256"]):
+                    raise OSError(
+                        "%s: the library file does not match its metadata "
+                        "or changed since the preview (run Verify Library, "
+                        "then import again)" % pkg)
+    except Exception as e:  # noqa: BLE001 - staging must always clean up
         ingest._cleanup_staging(staged, stop_dir=ingest.content_dir())
         return {"ok": False, "copied": [], "skipped": skipped, "kept": kept,
                 "roots": [],
@@ -206,9 +240,21 @@ def commit(packages, decisions=None, force_version=False):
                            "modified: %s" % e]}
 
     # Commit: rename each staged copy into place (same volume, near-atomic).
+    # A "new" slot is published without replacing anything: a file that
+    # appeared there after the preview stays (review 05). An overwrite only
+    # replaces what the user decided on, re-checked by hash right before.
     try:
         for pkg, tmp in zip(to_copy, staged):
-            os.replace(tmp, package_to_file(pkg))
+            dst = package_to_file(pkg)
+            if status[pkg] == "new":
+                store.rename_no_replace(tmp, dst)
+            else:
+                project_sha = (store.sha256_of(dst) if os.path.isfile(dst)
+                               else None)
+                if project_sha != expected[pkg].get("project_sha256"):
+                    raise OSError("%s changed in the project while the "
+                                  "import was running - left as it is" % pkg)
+                os.replace(tmp, dst)
             copied.append(pkg)
     except OSError as e:
         ingest._cleanup_staging(staged, stop_dir=ingest.content_dir())

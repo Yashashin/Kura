@@ -176,6 +176,14 @@ namespace KuraLibrary
 	bool SaveConfig(const TMap<FString, FString>& StringFields,
 		const TMap<FString, double>& NumberFields);
 
+	/** Snapshot / put back config.json around a settings change that must
+	 *  roll back when the reload or library setup fails (FIX-023 review 23). */
+	bool ReadConfigText(FString& OutText, bool& bOutExists);
+	bool RestoreConfigText(const FString& Text, bool bExisted);
+
+	/** Shared library-root rule for both settings flows (review 23). */
+	bool ValidateLibraryRoot(const FString& Root, FString& OutError);
+
 	/** %APPDATA%/Kura/config.json (for the gear menu's Open config.json). */
 	FString GetConfigFilePath();
 
@@ -201,7 +209,11 @@ namespace KuraLibrary
 	 *  over, so the count is right on an incremental pass too. */
 	TArray<TSharedPtr<FKuraEntry>> LoadEntries(
 		const TArray<TSharedPtr<FKuraEntry>>* Previous = nullptr,
-		int32* OutUnreadable = nullptr);
+		int32* OutUnreadable = nullptr,
+		/** Read this library instead of re-reading the settings - the panel
+		 *  passes the root / prefix it pins (FIX-023 C review 1). */
+		const FString& RootOverride = FString(),
+		const FString& PrefixOverride = FString());
 
 	/** Folder tree derived from the entries: the folders that hold them, plus
 	 *  their ancestors. One tree for the whole library since 2026-08-10 - the

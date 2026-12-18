@@ -4,8 +4,10 @@ Defaults can be overridden by %APPDATA%/Kura/config.json and by the
 KURA_LIBRARY_ROOT environment variable (used by tests). No unreal imports
 here - this module must stay usable outside the editor.
 """
+import contextlib
 import json
 import os
+import tempfile
 
 
 def default_library_root():
@@ -51,15 +53,25 @@ CONFIG_FILE = os.path.join(os.environ.get("APPDATA", ""), "Kura", "config.json")
 
 def _load():
     cfg = dict(_DEFAULTS)
+    error = ""
     try:
         # utf-8-sig: Windows Notepad saves UTF-8 with a BOM, which plain
         # "utf-8" hands to json.load as a stray character - ValueError, the
         # whole file ignored, and Kura silently back on the default library
         # root (2026-11-04). Kura itself still writes without a BOM.
         with open(CONFIG_FILE, encoding="utf-8-sig") as f:
-            cfg.update(json.load(f))
-    except (OSError, ValueError):
-        pass
+            loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            raise ValueError("not a JSON object")
+        cfg.update(loaded)
+    except FileNotFoundError:
+        pass  # first run: the defaults are the settings
+    except (OSError, ValueError) as e:
+        # Reported, not silently replaced by the default library (FIX-023
+        # review 23): reload_config() fails with this, and a panel pinned
+        # to the real library refuses to act on the default one.
+        error = "Kura settings could not be read (%s): %s" % (e, CONFIG_FILE)
+    globals()["CONFIG_ERROR"] = error
     if os.environ.get("KURA_LIBRARY_ROOT"):
         cfg["library_root"] = os.environ["KURA_LIBRARY_ROOT"]
     return cfg
@@ -99,6 +111,68 @@ def _apply(cfg):
 def reload():
     """Re-read config.json (after the F5 settings dialog saved it)."""
     _apply(_load())
+
+
+@contextlib.contextmanager
+def scoped_root(root):
+    """Act on `root` for the duration of the block, then put the settings
+    back exactly - nothing is written to config.json (C review 1)."""
+    saved = dict(_CFG)
+    error = CONFIG_ERROR
+    _apply(dict(saved, library_root=str(root)))
+    try:
+        yield
+    finally:
+        _apply(saved)
+        globals()["CONFIG_ERROR"] = error
+
+
+def settings_error(root, prefix):
+    """"" if a library root / prefix may be saved from Settings, else why not
+    (FIX-023 C review 2). Checks only - never creates anything: a folder
+    that does not exist yet is fine (SPEC F5: the library is created by the
+    explicit setup flow, not by Settings)."""
+    root = str(root).strip()
+    if not root:
+        return "The library folder is empty."
+    if os.name == "nt":
+        drive, rest = os.path.splitdrive(root)
+        absolute = bool(drive) and rest[:1] in ("\\", "/")
+    else:
+        absolute = os.path.isabs(root)
+    if not absolute:
+        return ("The library folder must be a full path with a drive (e.g. "
+                "D:\\Kura Library), not %s." % root)
+    if os.path.exists(root) and not os.path.isdir(root):
+        return "The library folder points at a file, not a folder: %s" % root
+    if os.path.isdir(root):
+        try:
+            fd, probe = tempfile.mkstemp(prefix=".kura-write-check.",
+                                         dir=root)
+            os.close(fd)
+            os.remove(probe)
+        except OSError as e:
+            return ("Kura cannot write to the library folder %s (%s)."
+                    % (root, e.strerror or e))
+    prefix = str(prefix)
+    parts = prefix.split("/")
+    if (not prefix.startswith("/Game/") or "\\" in prefix
+            or any(p in ("", ".", "..") for p in parts[2:])
+            or len(parts) < 3):
+        return ("The stable path prefix must be a /Game/ folder path such as "
+                "/Game/_AssetLib (no trailing slash), not %r." % prefix)
+    return ""
+
+
+def normalize_root(root):
+    return os.path.normcase(os.path.abspath(str(root)))
+
+
+def library_identity():
+    """(normalized root, prefix) of the library every call now acts on -
+    KURA_LIBRARY_ROOT included. What previews, bindings and the panel pin
+    are tied to (FIX-023 review 01)."""
+    return normalize_root(LIBRARY_ROOT), LIB_PREFIX
 
 
 _apply(_load())

@@ -174,6 +174,14 @@ def scan(root_dir, category):
                 by_type.setdefault(rule["type"], []).append(
                     (os.path.join(dirpath, fname), rule))
 
+        # ORM beats separate maps; demote the losers to the unmatched list.
+        # Decided BEFORE the duplicate check (FIX-023 review 18): two
+        # Roughness maps an ORM makes irrelevant must not block the set.
+        if "ORM" in by_type:
+            for sep in SEPARATE_TYPES:
+                if sep in by_type:
+                    info["unmatched"].extend(
+                        os.path.basename(m[0]) for m in by_type.pop(sep))
         # Ambiguity: two files for one slot (e.g. 2K + 4K, or nor_gl + nor_dx)
         for map_type, matches in sorted(by_type.items()):
             if len(matches) > 1:
@@ -181,12 +189,6 @@ def scan(root_dir, category):
                     "Multiple files match %s: %s - keep one and rescan"
                     % (map_type, ", ".join(os.path.basename(m[0])
                                            for m in matches)))
-        # ORM beats separate maps; demote the losers to the unmatched list
-        if "ORM" in by_type:
-            for sep in SEPARATE_TYPES:
-                if sep in by_type:
-                    info["unmatched"].extend(
-                        os.path.basename(m[0]) for m in by_type.pop(sep))
         if not by_type:
             info["errors"].append("No recognized textures in this folder")
 
@@ -227,7 +229,34 @@ def scan(root_dir, category):
         return {"ok": False, "sets": [],
                 "errors": ["No subfolders found - each texture set must be "
                            "one subfolder of the chosen folder"]}
-    return {"ok": True, "errors": [], "sets": sets}
+    return {"ok": True, "errors": [], "sets": sets,
+            "binding": _binding(root_dir, category, prefix, rules, sets)}
+
+
+def _binding(root_dir, category, prefix, rules, sets):
+    """What a Scan showed, as one digest (FIX-023 review 17): the source
+    folder, category, library prefix and matching rules, and per set its
+    name, target MI, blocking errors, unmatched files and every texture's
+    source path, type, destination and actual bytes. Import refuses unless a
+    fresh scan gives the same digest - a set added, a file replaced, a
+    blocked set turned ready or a rule edited all send the user back to
+    Scan."""
+    import hashlib
+    rows = []
+    for info in sets:
+        textures = []
+        for tex in info["textures"]:
+            digest = hashlib.sha256()
+            with open(tex["path"], "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    digest.update(chunk)
+            textures.append([tex["path"], tex["type"], tex["dest"],
+                             digest.hexdigest()])
+        rows.append([info["name"], info["mi"], sorted(info["errors"]),
+                     sorted(info["unmatched"]), textures])
+    payload = json.dumps([os.path.normcase(os.path.abspath(root_dir)),
+                          category, prefix, rules, rows], sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 COMPRESSION = {}
@@ -403,21 +432,30 @@ class _Progress:
         self._task.enter_progress_frame(1.0, str(label) or self._title)
 
 
-def commit(root_dir, category, master_path, flip_green=False):
+def commit(root_dir, category, master_path, flip_green=False, binding=None):
     """Import every non-blocked set and build its MI (SPEC F6). Re-scans so
-    the batch always reflects the disk right now."""
+    the batch always reflects the disk right now.
+
+    binding: the Scan's (FIX-023 review 17). When given, the fresh scan must
+    match it exactly or nothing is created - the panel always passes it;
+    direct callers without a preview may leave it out."""
     if not unreal:
         return {"ok": False, "errors": ["Editor only - run inside UE"],
                 "created": [], "skipped": []}
-    master = unreal.load_asset(str(master_path))
-    if not master or not isinstance(master, unreal.MaterialInterface):
-        return {"ok": False, "created": [], "skipped": [],
-                "errors": ["Master material not found: %s" % master_path]}
-
     result = scan(root_dir, category)
     if not result["ok"]:
         return {"ok": False, "created": [], "skipped": [],
                 "errors": result["errors"]}
+    if binding is not None and binding != result["binding"]:
+        return {"ok": False, "stale": True, "created": [], "skipped": [],
+                "errors": ["The source folder, its texture sets or the "
+                           "matching rules changed since Scan - nothing was "
+                           "imported. Scan again and check the list."]}
+
+    master = unreal.load_asset(str(master_path))
+    if not master or not isinstance(master, unreal.MaterialInterface):
+        return {"ok": False, "created": [], "skipped": [],
+                "errors": ["Master material not found: %s" % master_path]}
 
     rules_by_type = {r["type"]: r for r in _load_config()["rules"]}
     mel = unreal.MaterialEditingLibrary

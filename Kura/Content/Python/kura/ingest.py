@@ -5,6 +5,9 @@ under /Game/_AssetLib in the Content Browser before sending. Preview and
 commit share one analysis pass; commit re-runs it so decisions always apply
 to the current on-disk state.
 """
+import collections
+import hashlib
+import json
 import os
 import shutil
 
@@ -69,19 +72,99 @@ def _render_thumbnail(pkg, cls):
     return lib.export_thumbnail_png(pkg, png, config.THUMB_RESOLUTION)
 
 
-def _export_thumbnails(items):
-    """Write thumbnail PNGs into the Meta mirror (SPEC 7.2) for EVERY entry
-    in the batch - re-sending an asset re-renders after a camera/config
-    tweak, so no stale-PNG skipping. PCG assets are left out: no thumbnail
-    renderer exists for them, so a render only logs a warning (SPEC F9)."""
+# Last successful render per package, in this editor process only (PERF-024):
+# {package: (key, (png size, png mtime_ns))}. Nothing is persisted - a new
+# editor session renders everything once again.
+_THUMBS = collections.OrderedDict()
+THUMB_CACHE_MAX = 4096
+
+
+def _thumb_key(item, batch_digest):
+    """What a thumbnail render depends on, or None if it cannot be pinned
+    down. The batch digest covers every package of the send with its project
+    digest - a material's look comes from its master and textures, so any
+    change anywhere in the batch counts (conservative: a different selection
+    is a different batch). Statuses are left out, so a first send ("new")
+    can be reused by the identical second one ("same")."""
+    if not batch_digest or not item.get("sha256"):
+        return None
+    return (config.library_identity(), item["package"], item["class"],
+            item["sha256"], batch_digest, config.MATERIAL_PREVIEW_MESH,
+            config.THUMB_ORBIT_PITCH, config.THUMB_ORBIT_YAW,
+            config.THUMB_ORBIT_ZOOM, config.THUMB_RESOLUTION)
+
+
+def _batch_digest(batch):
+    rows = sorted((str(i["package"]), i.get("sha256")) for i in batch)
+    if any(sha is None for _p, sha in rows):
+        return None  # an unhashed member: never reuse anything
+    return hashlib.sha256(json.dumps(rows).encode("utf-8")).hexdigest()
+
+
+def _png_stat(package):
+    """(size, mtime_ns) of a non-empty library PNG, else None. One stat per
+    batch item - no reading, no walk."""
+    try:
+        st = os.stat(store.thumb_file(package))
+    except OSError:
+        return None
+    return (st.st_size, st.st_mtime_ns) if st.st_size > 0 else None
+
+
+def _reusable(item, key):
+    """An identical re-send ("same") whose PNG is still exactly the one the
+    last successful render with this key wrote. New and updated entries are
+    always drawn."""
+    if key is None or item.get("status") != "same":
+        return False
+    hit = _THUMBS.get(item["package"])
+    if hit is None or hit[0] != key or hit[1] != _png_stat(item["package"]):
+        return False
+    _THUMBS.move_to_end(item["package"])
+    return True
+
+
+def _remember(item, key):
+    stat = _png_stat(item["package"])
+    if key is None or stat is None:
+        _THUMBS.pop(item["package"], None)
+        return
+    _THUMBS[item["package"]] = (key, stat)
+    _THUMBS.move_to_end(item["package"])
+    while len(_THUMBS) > THUMB_CACHE_MAX:
+        _THUMBS.popitem(last=False)
+
+
+def _forget_thumbnails(packages):
+    for package in packages:
+        _THUMBS.pop(str(package), None)
+
+
+def _export_thumbnails(items, batch=None):
+    """Write thumbnail PNGs into the Meta mirror (SPEC 7.2). New and updated
+    entries are always rendered, and so is anything whose inputs may have
+    changed: a different render setting, library or batch content, a PNG
+    that is missing, empty or not the one Kura last wrote. Only an identical
+    re-send skips its render (PERF-024; see _thumb_key). PCG assets are
+    left out: no thumbnail renderer exists for them, so a render only logs a
+    warning (SPEC F9).
+
+    batch: every item of the send (including any the caller does not
+    render), for the batch digest; defaults to `items`."""
     if is_headless():
         return
+    digest = _batch_digest(items if batch is None else batch)
     items = [i for i in items if not i.get("pcg")]
+    keys = [_thumb_key(i, digest) for i in items]
+    todo = [(i, k) for i, k in zip(items, keys) if not _reusable(i, k)]
     # The slowest phase of an upload by far - one render per asset.
     with progress.Reporter("Kura: rendering thumbnails") as report:
-        for idx, item in enumerate(items, 1):
-            report(idx, len(items), item["package"])
-            if not _render_thumbnail(item["package"], item["class"]):
+        for idx, (item, key) in enumerate(todo, 1):
+            report(idx, len(todo), item["package"])
+            if _render_thumbnail(item["package"], item["class"]):
+                _remember(item, key)
+            else:
+                _forget_thumbnails([item["package"]])  # never cache failure
                 unreal.log_warning("Kura: no thumbnail written for %s"
                                    % item["package"])
 
@@ -98,6 +181,9 @@ def rerender_thumbnails(packages):
                 "errors": ["Thumbnail rendering is unavailable in headless runs"]}
     errors, rendered = [], []
     todo = [str(p) for p in packages]
+    # An explicit refresh always renders, and the next ordinary Send must
+    # not trust a key recorded before it (PERF-024).
+    _forget_thumbnails(todo)
     with progress.Reporter("Kura: rendering thumbnails") as report:
         for idx, pkg in enumerate(todo, 1):
             report(idx, len(todo), pkg)
@@ -226,6 +312,26 @@ def _save_dirty(packages):
     return [n for n in names if n not in still], sorted(still)
 
 
+def _settle_dirty(roots, d, on_reread=None, limit=20):
+    """Save dirty closure members until saving reveals nothing new (FIX-023
+    review 11). Saving A can add A -> B where B is itself dirty: the
+    closure is collected again after every save round, and any newly dirty
+    member is saved in turn. Returns (closure, unsaved); stops with the
+    still-dirty members as unsaved when a round makes no progress or the
+    round limit is reached."""
+    for _round in range(limit):
+        saved, unsaved = _save_dirty(d["game"])
+        if unsaved:
+            return d, unsaved
+        if not saved:
+            return d, []
+        if on_reread is not None:
+            on_reread()
+        deps.refresh_files([package_file_or_none(p) for p in saved])
+        d = deps.collect(roots)
+    return d, sorted(name for name, _p in dirty_packages(d["game"])) or []
+
+
 def _direct_deps(pkg, is_pcg=False):
     """Direct hard deps of one package, split into (game, engine).
 
@@ -255,7 +361,9 @@ def analyze(root_packages, deps_as_roots=False):
 
     Returns {"ok", "errors", "roots", "items"}; items only when ok.
     Item: {package, class, is_root, selected, status: new|same|conflict, size,
-           sha256 (only when this pass computed one - commit() reuses it),
+           sha256 (the project file's digest the binding was taken from -
+                   commit() builds the meta from it and checks staging
+                   against it),
            referrers (library entries affected, conflict only),
            pcg, required_plugins (SPEC F9; empty for anything not PCG)}.
 
@@ -293,7 +401,8 @@ def analyze(root_packages, deps_as_roots=False):
         report(2, 4, "Collecting dependencies")
         d = deps.collect_fresh(roots, package_file_or_none)
         report(3, 4, "Saving modified assets")
-        saved, unsaved = _save_dirty(d["game"])
+        d, unsaved = _settle_dirty(roots, d, lambda: report(
+            4, 4, "Re-reading saved assets"))
         if unsaved:
             # Stop the batch here: everything after compares and copies the
             # files on disk, which do not hold these edits (review 05).
@@ -303,10 +412,6 @@ def analyze(root_packages, deps_as_roots=False):
                 "sent. Check the Output Log for why (a read-only file or a "
                 "source control lock is the usual cause), save them, then "
                 "send again: %s" % (len(unsaved), ", ".join(unsaved))]}
-        if saved:
-            report(4, 4, "Re-reading saved assets")
-            deps.refresh_files([package_file_or_none(p) for p in saved])
-            d = deps.collect(roots)
 
     # A redirector that survived the fixup (the report window was cancelled,
     # a referencer failed to save, or no editor UI to run it in) would
@@ -410,10 +515,18 @@ def analyze(root_packages, deps_as_roots=False):
                 else:
                     sha = store.sha256_of(src)
                     same = meta["sha256"] == sha
-                if same:
-                    status, referrers = "same", []
-                else:
-                    status, referrers = "conflict", library.referrers_of(pkg)
+                if same and store.sha256_of(lib_file) != meta["sha256"]:
+                    # "Identical" to a meta whose file has drifted would
+                    # leave the damage in place and call it fine (review 04).
+                    errors.append(
+                        "%s: the library file does not match its metadata "
+                        "(changed or damaged) - run Verify Library, restore "
+                        "or delete the entry, then send again: %s"
+                        % (pkg, lib_file))
+                    continue
+                # A conflict's referrers are filled in after the loop, all in
+                # one lookup (PERF-024) - one connection per conflict before.
+                status, referrers = ("same" if same else "conflict"), []
             items.append({
                 "package": pkg,
                 "class": classes[pkg],
@@ -421,18 +534,60 @@ def analyze(root_packages, deps_as_roots=False):
                 "selected": pkg in picked,
                 "status": status,
                 "size": size,
-                "sha256": sha,  # None = not computed here; commit() will
+                # Filled in by _binding() for every item since FIX-023: the
+                # digest the binding was taken from, reused by commit().
+                "sha256": sha,
                 "referrers": referrers,
                 "pcg": pkg in plugins,
                 "required_plugins": plugins.get(pkg, []),
             })
     if errors:
         return {"ok": False, "errors": errors, "roots": roots, "items": []}
-    return {"ok": True, "errors": [], "roots": roots, "items": items}
+    conflicts = [i for i in items if i["status"] == "conflict"]
+    if conflicts:
+        refs = library.referrers_of_many(i["package"] for i in conflicts)
+        for item in conflicts:
+            item["referrers"] = refs[item["package"]]
+    # After the referrers: the binding includes them.
+    return {"ok": True, "errors": [], "roots": roots, "items": items,
+            "binding": _binding(items, deps_as_roots)}
 
 
+def _binding(items, deps_as_roots):
+    """Fingerprint of a Send preview (review 02): per member the status, the
+    project file's size and SHA-256, the library meta's hash and root flag,
+    whether the user picked it and the referrers shown - a file saved again
+    after the preview, an entry updated by someone else or a new closure
+    member all change it."""
+    rows = []
+    for item in items:
+        src = package_file_or_none(item["package"])
+        stat = os.stat(src) if src else None
+        try:
+            meta = store.load_meta(item["package"])
+        except RuntimeError:
+            meta = None
+        # Not item["is_root"] / deps_as_roots: the dialog's own "Mark
+        # Dependencies as Roots" checkbox may change those after the preview.
+        # The actual bytes, new entries included: size + mtime miss a
+        # same-length edit whose mtime was put back (B review 1).
+        sha = item.get("sha256") or (store.sha256_of(src) if src else None)
+        # Kept in the item: commit() builds the meta from this exact digest
+        # and checks the staged copy against it, so bytes changed after the
+        # binding was taken can never be staged under it (B final review).
+        item["sha256"] = sha
+        rows.append([item["package"], item["status"], item["size"],
+                     stat.st_size if stat else None, sha,
+                     meta["sha256"] if meta else None,
+                     bool(meta and meta.get("is_root")),
+                     bool(item.get("selected")),
+                     sorted(item.get("referrers") or [])])
+    return store.binding_of("send", None, rows)
+
+
+@library.locked
 def commit(root_packages, decisions=None, deps_as_roots=False, add_tags=None,
-           collection=""):
+           collection="", binding=None):
     """Apply an ingest (SPEC F1 steps 6-7).
 
     decisions: {package: "update" | "keep"} for every conflict item
@@ -454,6 +609,11 @@ def commit(root_packages, decisions=None, deps_as_roots=False, add_tags=None,
     if not a["ok"]:
         return {"ok": False, "errors": a["errors"],
                 "added": [], "updated": [], "skipped": []}
+    # Decisions were made against the dialog's preview (FIX-023 review 02);
+    # one-shot callers pass no binding.
+    if binding is not None and binding != a.get("binding"):
+        return {"ok": False, "stale": True, "added": [], "updated": [],
+                "skipped": [], "errors": [store.STALE_MESSAGE]}
 
     conflicts = [i["package"] for i in a["items"] if i["status"] == "conflict"]
     undecided = [p for p in conflicts if decisions.get(p) not in ("update", "keep")]
@@ -463,26 +623,36 @@ def commit(root_packages, decisions=None, deps_as_roots=False, add_tags=None,
 
     ever = engine_version()
     project = str(unreal.SystemLibrary.get_game_name())
-    added, updated, skipped = [], [], []
+    added, updated, skipped, kept = [], [], [], []
 
     # Plan: build the new meta for every incoming item without touching the
-    # library yet ("keep"/"same" only get their root promotion, which never
-    # rewrites a tree file).
+    # library yet. "same" only gets its root promotion, which never rewrites
+    # a tree file - and is applied only once staging has passed (review 16).
+    # "keep" (Ignore) is the user declining this version: it is skipped and
+    # neither promoted nor filed.
     plan = []  # (item, meta)
     promoted = []  # metas changed without a file write (root promotion)
+    to_promote = []
+    # Write lock checked and the write marked pending before the first meta
+    # or file changes; cleared only once the index rows are in (FIX-023
+    # review 06). A "database is locked" now stops here, with nothing placed.
+    pending = library.begin_pending()
     for item in a["items"]:
         pkg = item["package"]
         src = package_to_file(pkg)
 
-        if item["status"] == "same" or decisions.get(pkg) == "keep":
+        if decisions.get(pkg) == "keep" and item["status"] == "conflict":
+            skipped.append(pkg)
+            kept.append(pkg)
+            continue
+        if item["status"] == "same":
             skipped.append(pkg)
             # actively ingesting an existing entry promotes it to root (SPEC 3)
             if item["is_root"]:
                 meta = store.load_meta(pkg)
                 if meta and not meta.get("is_root"):
                     meta["is_root"] = True
-                    store.save_meta(meta)
-                    promoted.append(meta)
+                    to_promote.append(meta)
             continue
 
         hard, engine = _direct_deps(pkg, item["pcg"])
@@ -514,22 +684,28 @@ def commit(root_packages, decisions=None, deps_as_roots=False, add_tags=None,
     # Stage: copy every incoming file next to its destination first, so a
     # copy failure (file lock, network drive, disk full) aborts the whole
     # batch before anything is archived - the library stays untouched.
+    # Staging names are private (unique, created by this call), and each
+    # staged copy must hash to the sha256 its meta will record - a source
+    # changed after hashing never lands as an entry that is already drifted
+    # (review 04 / 05).
     staged = []  # tmp paths, parallel to plan
     try:
         with progress.Reporter("Kura: copying assets into the library") as report:
-            for idx, (item, _meta) in enumerate(plan, 1):
+            for idx, (item, meta) in enumerate(plan, 1):
                 report(idx, len(plan), item["package"])
                 dst = store.tree_file(item["package"])
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
-                tmp = dst + ".kura-staging"
+                tmp = store.stage_copy(package_to_file(item["package"]), dst)
                 staged.append(tmp)
-                shutil.copy2(package_to_file(item["package"]), tmp)
+                if (os.path.getsize(tmp) != meta["size"]
+                        or store.sha256_of(tmp) != meta["sha256"]):
+                    raise OSError(
+                        "%s changed while it was being sent (its bytes no "
+                        "longer match what was checked) - save it and send "
+                        "again" % item["package"])
     except OSError as e:
         _cleanup_staging(staged)
-        # The root promotions above are already in their metas; without this
-        # the index kept calling them dependencies until the next full
-        # rebuild (2026-11-04). The library's FILES were not modified.
-        library.update_entries(promoted)
+        library.end_pending(pending)  # nothing was written (review 16)
         return {"ok": False, "added": [], "updated": [], "skipped": skipped,
                 "errors": ["Staging copy failed - the library was not "
                            "modified: %s" % e]}
@@ -543,30 +719,63 @@ def commit(root_packages, decisions=None, deps_as_roots=False, add_tags=None,
              if err]
     if taken:
         _cleanup_staging(staged)
-        library.update_entries(promoted)  # same reason as the staging failure
+        library.end_pending(pending)
         return {"ok": False, "added": [], "updated": [], "skipped": skipped,
                 "errors": ["Upload stopped before changing the library:"]
                 + taken}
 
+    # Staging passed: now the root promotions (review 16). A failure here
+    # stops before any file is published: staging is removed, and the
+    # promotions that did land are indexed and reported (B review 1).
+    try:
+        for meta in to_promote:
+            store.save_meta(meta)
+            promoted.append(meta)
+    except OSError as e:
+        _cleanup_staging(staged)
+        library.update_entries(promoted)
+        library.end_pending(pending)
+        done = [m["package"] for m in promoted]
+        return {"ok": False, "added": [], "updated": [], "skipped": skipped,
+                "promoted": done,
+                "errors": ["Upload stopped before any asset was placed: "
+                           "setting %s as a root failed (%s)."
+                           % (to_promote[len(promoted)]["package"], e)]
+                + (["Already set as roots: %s" % ", ".join(done)]
+                   if done else [])}
+
     # Commit: archive the old version, then rename the staged copy into
-    # place (same volume, so os.replace is cheap and near-atomic).
+    # place (same volume, so a rename is cheap and near-atomic). A new slot
+    # is taken without replacing anything, metadata included (review 05);
+    # only an identical unregistered file (interrupted upload) is replaced.
     archive_batch = None
     try:
         for (item, meta), tmp in zip(plan, staged):
             pkg = item["package"]
+            tree = store.tree_file(pkg)
             if item["status"] == "conflict":
                 archive_batch = store.archive([pkg], batch_dir=archive_batch)
+                # The slot was just emptied: anything appearing in it now
+                # fails the rename rather than being overwritten (B review 1).
+                store.rename_no_replace(tmp, tree)
+                store.save_meta(meta, replace=False)
             else:
                 slot_error = store.new_slot_error(pkg, meta["sha256"])
                 if slot_error:  # taken in the moment since the check above
                     raise OSError(slot_error)
-            os.replace(tmp, store.tree_file(pkg))
-            store.save_meta(meta)
+                if os.path.lexists(tree):
+                    # The identical file an interrupted upload left: it
+                    # stays in place, our copy goes (B review 1).
+                    os.remove(tmp)
+                else:
+                    store.rename_no_replace(tmp, tree)
+                store.save_meta(meta, replace=False)
             (updated if item["status"] == "conflict" else added).append(pkg)
     except OSError as e:
         _cleanup_staging(staged)
         library.rebuild_index()
-        errors = ["Ingest interrupted after %d of %d file(s): %s"
+        library.end_pending(pending)  # the rebuild shows what landed
+        errors =["Ingest interrupted after %d of %d file(s): %s"
                   % (len(added) + len(updated), len(plan), e)]
         if archive_batch:
             errors.append("Archived library versions are in: %s" % archive_batch)
@@ -581,6 +790,7 @@ def commit(root_packages, decisions=None, deps_as_roots=False, add_tags=None,
     # rebuild stays on the interrupted path above, where what landed is not
     # known.
     library.update_entries([meta for _item, meta in plan] + promoted)
+    library.end_pending(pending)
 
     # File the batch (F8). After the index update, so membership lands on
     # entries that are already registered. A filing problem must not fail an
@@ -588,8 +798,11 @@ def commit(root_packages, decisions=None, deps_as_roots=False, add_tags=None,
     filed, filing_error = [], ""
     if collection:
         try:
+            # Not an Ignored conflict: the user declined that version, and
+            # filing it would change the entry anyway (review 16).
             filed = catalog.assign(
-                [p for p in a["roots"] if store.exists(p)], collection)["changed"]
+                [p for p in a["roots"] if store.exists(p) and p not in kept],
+                collection)["changed"]
         except (RuntimeError, ValueError) as e:
             # Returned as well as logged: the panel shows it next to the
             # success notice, the way a .kurapack import reports
@@ -600,11 +813,14 @@ def commit(root_packages, decisions=None, deps_as_roots=False, add_tags=None,
 
     # Never render a thumbnail from a project file the user chose to KEEP out
     # of the library - it differs from the library version by definition.
-    kept = {i["package"] for i in a["items"]
-            if i["status"] == "conflict" and decisions.get(i["package"]) == "keep"}
-    _export_thumbnails([i for i in a["items"] if i["package"] not in kept])
+    # Its stale cache entry goes too. The whole batch, kept items included,
+    # feeds the reuse key: they are part of what the renders see.
+    _forget_thumbnails(kept)
+    _export_thumbnails([i for i in a["items"] if i["package"] not in kept],
+                       batch=a["items"])
     unreal.log("Kura: ingest done - added %d, updated %d, skipped %d"
                % (len(added), len(updated), len(skipped)))
     return {"ok": True, "errors": [], "added": added, "updated": updated,
-            "skipped": skipped, "filed": filed,
+            "skipped": skipped, "kept": kept, "filed": filed,
+            "promoted": [m["package"] for m in promoted],
             "filing_error": filing_error}

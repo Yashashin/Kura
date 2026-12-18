@@ -71,7 +71,7 @@ Every library asset keeps one stable path — `/Game/_AssetLib/...` — identica
 2. Extract it into that engine's plugin folder, so that `...\UE_5.7\Engine\Plugins\Marketplace\Kura\Kura.uplugin` exists.
 3. Start the editor, enable *Kura* in **Edit → Plugins** (its Python dependencies come along automatically) and restart when prompted.
 
-**Updating to 1.2.3:** Close the editor before replacing the installed plugin. Existing libraries and `.kurapack` files keep their format. [Read the release notes](https://github.com/Yashashin/Kura/releases/tag/v1.2.3).
+**Updating to 1.2.4** — Close Unreal Editor and replace only the installed `Kura` plugin folder with the one from the matching ZIP. Keep your library, projects and `%APPDATA%\Kura` settings in place. No migration or reimport is needed. [Read the release notes](https://github.com/Yashashin/Kura/releases/tag/v1.2.4).
 
 ## 🚀 Quick start
 

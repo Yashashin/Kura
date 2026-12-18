@@ -60,34 +60,46 @@ def _module_owners():
     names = sorted(str(n) for n in unreal.PluginBlueprintLibrary.get_enabled_plugin_names())
     if _owners["key"] == names:
         return _owners["modules"]
-    modules = {}
+    modules, failed = {}, []
     for name in names:
         path = unreal.PluginBlueprintLibrary.get_plugin_descriptor_file_path(name)
         if not path:
+            failed.append(name)  # no descriptor to read: its modules unknown
             continue
         path = str(unreal.Paths.convert_relative_path_to_full(path))
         try:
             with open(path, encoding="utf-8-sig") as f:
                 descriptor = json.load(f)
         except (OSError, ValueError) as e:
-            unreal.log_warning("Kura: could not read %s: %s" % (path, e))
+            if hasattr(unreal, "log_warning"):
+                unreal.log_warning("Kura: could not read %s: %s" % (path, e))
+            failed.append(name)
             continue
         for module in descriptor.get("Modules") or []:
             if module.get("Name"):
                 modules[str(module["Name"])] = name
-    _owners["key"], _owners["modules"] = names, modules
+    # An incomplete map is never cached (FIX-023 review 19): the next call
+    # reads the descriptors again, and required_plugins() refuses a module it
+    # cannot place while any descriptor is unreadable.
+    _owners["failed"] = failed
+    _owners["key"] = None if failed else names
+    _owners["modules"] = modules
     return modules
 
 
 def _project_modules():
-    """Code modules of the current project itself (its .uproject)."""
-    path = str(unreal.Paths.convert_relative_path_to_full(
-        unreal.Paths.get_project_file_path()))
+    """Code modules of the current project itself (its .uproject), or None
+    when the file cannot be read - "no modules" and "unknown" are different
+    answers (FIX-023 review 19)."""
+    raw = unreal.Paths.get_project_file_path()
+    if not raw:
+        return set()  # no project file at all (e.g. a program, not a game)
+    path = str(unreal.Paths.convert_relative_path_to_full(raw))
     try:
         with open(path, encoding="utf-8-sig") as f:
             descriptor = json.load(f)
     except (OSError, ValueError):
-        return set()
+        return None
     return {str(m["Name"]) for m in descriptor.get("Modules") or [] if m.get("Name")}
 
 
@@ -109,9 +121,13 @@ def required_plugins(pkg):
         if module in owners:
             plugins.add(owners[module])
             continue
+        if module in _CORE_MODULES:
+            continue  # in every installation, whatever else could be read
         if project is None:
             project = _project_modules()
-        if module in project:
+            if project is None:
+                project = False  # unreadable (FIX-023 review 19)
+        if project and module in project:
             errors.append(
                 "%s uses code from this project's own %s module (a custom PCG "
                 "node?) - other projects will never have it, so it cannot go "
@@ -119,7 +135,28 @@ def required_plugins(pkg):
         elif unreal.find_object(None, dep) is None:
             errors.append("%s uses code module %s, which is not loaded in this "
                           "editor" % (pkg, module))
+        elif project is False:
+            # Loaded, but whose? Without the .uproject it may be this
+            # project's own code: fail closed, retry once it is readable.
+            errors.append(
+                "%s uses code module %s, and the project file could not be "
+                "read to tell whether it is this project's own code - "
+                "nothing was sent. Check the .uproject, then try again"
+                % (pkg, module))
+        elif _owners.get("failed"):
+            # Loaded and not the project's - but it may be the module of a
+            # plugin whose descriptor could not be read (or has none): the
+            # plugin a recipient needs would be missing from the entry.
+            errors.append(
+                "%s uses code module %s, which may belong to a plugin whose "
+                "descriptor could not be read (%s) - nothing was sent. Try "
+                "again; Kura reads them anew"
+                % (pkg, module, ", ".join(_owners["failed"])))
     return sorted(plugins), errors
+
+
+# Engine core modules: present in every installation, never a plugin's.
+_CORE_MODULES = {"Core", "CoreUObject", "Engine"}
 
 
 def plugins_needed(meta):

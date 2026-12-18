@@ -109,6 +109,18 @@ namespace
 		return Batch;
 	}
 
+	/** The preview's binding (FIX-023 review 02), or "" - which the commit
+	 *  bridges refuse, so a preview without one fails closed. */
+	FString PreviewBinding(const TSharedPtr<FJsonObject>& Preview)
+	{
+		FString Binding;
+		if (Preview.IsValid())
+		{
+			Preview->TryGetStringField(TEXT("binding"), Binding);
+		}
+		return Binding;
+	}
+
 	TArray<FString> ErrorsFromResult(const TSharedPtr<FJsonObject>& Result)
 	{
 		TArray<FString> Out;
@@ -464,9 +476,10 @@ namespace
 				int32 InitialIdx = Options->IndexOfByPredicate(
 					[&R](const TSharedPtr<FString>& O) { return *O == *R->Decision; });
 				InitialIdx = FMath::Max(InitialIdx, 0);
+				TSharedPtr<SComboBox<TSharedPtr<FString>>> Combo;
 				RowBox->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(6.f, 0.f, 0.f, 0.f)
 				[
-					SNew(SComboBox<TSharedPtr<FString>>)
+					SAssignNew(Combo, SComboBox<TSharedPtr<FString>>)
 					.OptionsSource(&Options.Get())
 					.InitiallySelectedItem((*Options)[InitialIdx])
 					// Both the dropdown rows and the closed display show the
@@ -489,6 +502,9 @@ namespace
 						SNew(STextBlock).Text_Lambda([R, LabelForKey]() { return LabelForKey(*R->Decision); })
 					]
 				];
+				// Generated from Decision (a row coming back after filtering or
+				// scrolling shows the current choice); bulk buttons sync it.
+				R->Combo = Combo;
 			}
 			TSharedRef<SVerticalBox> Cell = SNew(SVerticalBox)
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 2.f) [ RowBox ];
@@ -568,13 +584,24 @@ namespace
 			[
 				SNew(SButton)
 				.Text(FText::Format(LOCTEXT("DecideAll", "{0} All"), Opt.Label))
-				.OnClicked_Lambda([Held, Key]()
+				.OnClicked_Lambda([Held, Key, Options]()
 				{
+					// Every conflict in Held - visible or filtered out - gets the
+					// decision, and any combo on screen gets the same item as its
+					// own selection (FIX-023 review 03): a later click on the old
+					// value is then a real change, not an ignored re-select.
+					const TSharedPtr<FString>* Item = Options->FindByPredicate(
+						[&Key](const TSharedPtr<FString>& O) { return *O == Key; });
 					for (const TSharedPtr<FKuraPreviewRow>& R : *Held)
 					{
 						if (R->Status == TEXT("conflict") && R->Decision.IsValid())
 						{
 							*R->Decision = Key;
+							const TSharedPtr<SComboBox<TSharedPtr<FString>>> Combo = R->Combo.Pin();
+							if (Combo.IsValid() && Item)
+							{
+								Combo->SetSelectedItem(*Item);
+							}
 						}
 					}
 					return FReply::Handled();
@@ -1181,7 +1208,7 @@ namespace
 	 *  when the Python call failed. */
 	bool BuildDeleteRows(const TArray<FString>& Packages,
 		TArray<TSharedPtr<FKuraDeleteRow>>& OutRows, int32& OutNumDeps,
-		TSharedPtr<const SWidget> ModalParent)
+		FString& OutBinding, TSharedPtr<const SWidget> ModalParent)
 	{
 		const TSharedPtr<FJsonObject> Preview = KuraPython::Call(FString::Printf(
 			TEXT("delete_preview('%s')"),
@@ -1197,6 +1224,10 @@ namespace
 				ErrorsFromResult(Preview), ModalParent);
 			return false;
 		}
+		// Bound to what this dialog shows (FIX-023 review 02): the delete is
+		// refused as stale if roots, referrers or the clean-up set change.
+		OutBinding.Reset();
+		Preview->TryGetStringField(TEXT("binding"), OutBinding);
 		const TSharedPtr<FJsonObject>* Blocked = nullptr;
 		Preview->TryGetObjectField(TEXT("blocked"), Blocked);
 		for (const FString& Pkg : Packages)
@@ -1231,11 +1262,22 @@ namespace
 
 	/** Archive the given entries and report the outcome (partial completion is
 	 *  explicit: what went in, what stayed blocked). */
-	void ArchiveEntries(const TArray<FString>& Packages, TSharedPtr<const SWidget> ModalParent)
+	void ArchiveEntries(const TArray<FString>& Chosen, const TArray<FString>& Previewed,
+		const FString& Binding, TSharedPtr<const SWidget> ModalParent)
 	{
+		// Explicit choices vs. the automatic clean-up rows: Python re-judges
+		// the latter against the preview binding (FIX-023 review 02).
+		TArray<FString> Explicit, Cleanup;
+		for (const FString& Pkg : Chosen)
+		{
+			(Previewed.Contains(Pkg) ? Explicit : Cleanup).Add(Pkg);
+		}
 		const TSharedPtr<FJsonObject> Result = KuraPython::Call(FString::Printf(
-			TEXT("delete_entries('%s')"),
-			*KuraPython::EscapePyStr(KuraPython::ToJsonArray(Packages))));
+			TEXT("delete_entries('%s', '%s', '%s', '%s')"),
+			*KuraPython::EscapePyStr(KuraPython::ToJsonArray(Explicit)),
+			*KuraPython::EscapePyStr(KuraPython::ToJsonArray(Cleanup)),
+			*KuraPython::EscapePyStr(Binding),
+			*KuraPython::EscapePyStr(KuraPython::ToJsonArray(Previewed))));
 		bool bOk = false;
 		TArray<FString> Archived;
 		if (Result.IsValid())
@@ -1262,7 +1304,7 @@ namespace
 				{
 					Lines.Add(TEXT("    ") + Pkg);
 				}
-				Lines.Add(FString::Printf(TEXT("Blocked (%d):"), Packages.Num() - Archived.Num()));
+				Lines.Add(FString::Printf(TEXT("Blocked (%d):"), Chosen.Num() - Archived.Num()));
 			}
 			Lines.Append(ErrorsFromResult(Result));
 			KuraActions::ShowErrorsDialog(Archived.Num() > 0
@@ -1272,10 +1314,12 @@ namespace
 		}
 		else
 		{
-			KuraActions::Notify(true, Packages.Num() == 1
+			// What actually went in (a stale or partly blocked request can
+			// archive fewer than were chosen).
+			KuraActions::Notify(true, Archived.Num() == 1
 				? LOCTEXT("DeleteDoneOne", "Kura: entry archived")
 				: FText::Format(LOCTEXT("DeleteDoneMany", "Kura: {0} entries archived"),
-					FText::AsNumber(Packages.Num())));
+					FText::AsNumber(Archived.Num())));
 		}
 		KuraActions::OnLibraryChanged().Broadcast();
 	}
@@ -1394,16 +1438,20 @@ void KuraActions::RunIngestFlow(TSharedPtr<const SWidget> ModalParent)
 		BatchTags,
 		FKuraCollectionPicker{ CollectionId },
 		ModalParent,
-		[ModalParent, Roots, DepsAsRoots, BatchTags, CollectionId, CollectionKey](const TMap<FString, FString>& Decisions)
+		[ModalParent, Roots, DepsAsRoots, BatchTags, CollectionId, CollectionKey,
+			Binding = PreviewBinding(Preview)](const TMap<FString, FString>& Decisions)
 		{
 			KuraLibrary::SaveConfig({ { CollectionKey, *CollectionId } },
 				{ { TEXT("ingest_deps_as_roots"), *DepsAsRoots ? 1.0 : 0.0 } });
-			const FString Statement = FString::Printf(TEXT("ingest_commit('%s', '%s', %s, '%s', '%s')"),
+			// The preview's binding: anything changed since the dialog opened
+			// refuses the commit as stale (FIX-023 review 02).
+			const FString Statement = FString::Printf(TEXT("ingest_commit('%s', '%s', %s, '%s', '%s', '%s')"),
 				*KuraPython::EscapePyStr(KuraPython::ToJsonArray(Roots)),
 				*KuraPython::EscapePyStr(KuraPython::ToJsonObject(Decisions)),
 				*(*DepsAsRoots ? FString(TEXT("True")) : FString(TEXT("False"))),
 				*KuraPython::EscapePyStr(*BatchTags),
-				*KuraPython::EscapePyStr(*CollectionId));
+				*KuraPython::EscapePyStr(*CollectionId),
+				*KuraPython::EscapePyStr(Binding));
 			const TSharedPtr<FJsonObject> Result = KuraPython::Call(Statement);
 			bool bCommitOk = false;
 			if (Result.IsValid())
@@ -1486,12 +1534,16 @@ void KuraActions::RunImportFlow(const TArray<FString>& Packages,
 		/*BatchTags*/ nullptr,
 		/*Picker*/ {},
 		ModalParent,
-		[ModalParent, PkgArg, Force](const TMap<FString, FString>& Decisions)
+		[ModalParent, PkgArg, Force,
+			Binding = PreviewBinding(Preview)](const TMap<FString, FString>& Decisions)
 		{
-			const FString Statement = FString::Printf(TEXT("import_commit('%s', '%s', %s)"),
+			// Bound to this preview (FIX-023 review 02): a project file saved
+			// or moved since then refuses the import as stale.
+			const FString Statement = FString::Printf(TEXT("import_commit('%s', '%s', %s, '%s')"),
 				*PkgArg,
 				*KuraPython::EscapePyStr(KuraPython::ToJsonObject(Decisions)),
-				*Force);
+				*Force,
+				*KuraPython::EscapePyStr(Binding));
 			const TSharedPtr<FJsonObject> Result = KuraPython::Call(Statement);
 			bool bCommitOk = false;
 			if (Result.IsValid())
@@ -1518,7 +1570,8 @@ void KuraActions::RunDeleteFlow(const TArray<FString>& Packages, TSharedPtr<cons
 	}
 	TArray<TSharedPtr<FKuraDeleteRow>> Rows;
 	int32 NumDeps = 0;
-	if (!BuildDeleteRows(Packages, Rows, NumDeps, ModalParent))
+	FString Binding;
+	if (!BuildDeleteRows(Packages, Rows, NumDeps, Binding, ModalParent))
 	{
 		return;
 	}
@@ -1533,7 +1586,7 @@ void KuraActions::RunDeleteFlow(const TArray<FString>& Packages, TSharedPtr<cons
 				FText::FromString(FString::Join(Packages, TEXT("\n"))));
 		if (FMessageDialog::Open(EAppMsgType::YesNo, Ask) == EAppReturnType::Yes)
 		{
-			ArchiveEntries(Packages, ModalParent);
+			ArchiveEntries(Packages, Packages, Binding, ModalParent);
 		}
 		return;
 	}
@@ -1542,9 +1595,9 @@ void KuraActions::RunDeleteFlow(const TArray<FString>& Packages, TSharedPtr<cons
 			"{0}|plural(one=This entry pulls,other=These entries pull) in {1} {1}|plural(one=dependency,other=dependencies) nothing else in the library uses. Archive them too, or uncheck the ones you want to keep."),
 			Packages.Num(), NumDeps),
 		Rows, ModalParent,
-		[ModalParent](const TArray<FString>& Chosen)
+		[ModalParent, Packages, Binding](const TArray<FString>& Chosen)
 		{
-			ArchiveEntries(Chosen, ModalParent);
+			ArchiveEntries(Chosen, Packages, Binding, ModalParent);
 		});
 }
 
@@ -1552,7 +1605,8 @@ void KuraActions::RunCleanUnusedFlow(TSharedPtr<const SWidget> ModalParent)
 {
 	TArray<TSharedPtr<FKuraDeleteRow>> Rows;
 	int32 NumDeps = 0;
-	if (!BuildDeleteRows(TArray<FString>(), Rows, NumDeps, ModalParent))
+	FString Binding;
+	if (!BuildDeleteRows(TArray<FString>(), Rows, NumDeps, Binding, ModalParent))
 	{
 		return;
 	}
@@ -1566,9 +1620,9 @@ void KuraActions::RunCleanUnusedFlow(TSharedPtr<const SWidget> ModalParent)
 			"{0} auto-collected {0}|plural(one=dependency,other=dependencies) in the library {0}|plural(one=is,other=are) referenced by nothing. Uncheck anything you want to keep - or mark it as a root instead, and it will stop showing up here."),
 			NumDeps),
 		Rows, ModalParent,
-		[ModalParent](const TArray<FString>& Chosen)
+		[ModalParent, Binding](const TArray<FString>& Chosen)
 		{
-			ArchiveEntries(Chosen, ModalParent);
+			ArchiveEntries(Chosen, TArray<FString>(), Binding, ModalParent);
 		});
 }
 
@@ -1757,14 +1811,19 @@ bool KuraActions::RunCreateLibraryFlow(const FString& InRoot,
 			"folder button."), *Root) }, ModalParent);
 		return false;
 	}
-	if (!KuraLibrary::SaveConfig({ { TEXT("library_root"), Root } }, {}))
+	FString RootError;
+	if (!KuraLibrary::ValidateLibraryRoot(Root, RootError))
 	{
-		ShowErrorsDialog(Title, { FString::Printf(TEXT(
-			"Could not write the settings file %s."),
-			*KuraLibrary::GetConfigFilePath()) }, ModalParent);
+		ShowErrorsDialog(Title, { RootError }, ModalParent);
 		return false;
 	}
-	const TSharedPtr<FJsonObject> Result = KuraPython::Call(TEXT("init_library()"));
+	// Set the candidate up first, without publishing it (FIX-023 review 23,
+	// C review 1): only a library that was created successfully is then
+	// saved as the global root - atomically, keeping every other setting and
+	// unknown key. A settings file that exists but cannot be read is refused
+	// by SaveConfig, never replaced.
+	const TSharedPtr<FJsonObject> Result = KuraPython::Call(FString::Printf(
+		TEXT("init_library('%s')"), *KuraPython::EscapePyStr(Root)));
 	bool bOk = false;
 	if (Result.IsValid())
 	{
@@ -1772,11 +1831,15 @@ bool KuraActions::RunCreateLibraryFlow(const FString& InRoot,
 	}
 	if (!bOk)
 	{
-		// The config now points at a root that could not be created. That is
-		// on purpose: the panel's missing-root state shows the path and offers
-		// this flow again, so the failed attempt is visible and fixable rather
-		// than forgotten.
 		ShowErrorsDialog(Title, ErrorsFromResult(Result), ModalParent);
+		return false;
+	}
+	if (!KuraLibrary::SaveConfig({ { TEXT("library_root"), Root } }, {}))
+	{
+		ShowErrorsDialog(Title, { FString::Printf(TEXT(
+			"The library was created at %s, but the settings file %s could not be read or "
+			"written - it was left as it was, and Kura still uses the previous library."),
+			*Root, *KuraLibrary::GetConfigFilePath()) }, ModalParent);
 		return false;
 	}
 	Notify(true, LOCTEXT("CreateLibDone", "Kura: library ready"));
@@ -2015,11 +2078,22 @@ void KuraActions::RunArchiveFlow(TSharedPtr<const SWidget> ModalParent)
 
 	const TSharedRef<SVerticalBox> ListBox = SNew(SVerticalBox);
 	// Rebuild re-queries list_archive() and refills the rows; shared so the
-	// row buttons can trigger it after restore/delete.
+	// row buttons can trigger it after restore/delete. Only this function's
+	// local owns it (FIX-023 review 22): Rebuild, its rows' buttons and the
+	// Clear All button hold it, the list and the browser weakly, so closing
+	// the window releases every row, the list and the old panel - the strong
+	// self-capture plus buttons-own-Rebuild-owns-list cycle kept them all.
 	const TSharedRef<TFunction<void()>> Rebuild = MakeShared<TFunction<void()>>();
-	*Rebuild = [ListBox, Rebuild, ModalParent]()
+	const TWeakPtr<TFunction<void()>> WeakRebuild = Rebuild;
+	const TWeakPtr<const SWidget> WeakParent = ModalParent;
+	*Rebuild = [WeakList = TWeakPtr<SVerticalBox>(ListBox), WeakRebuild, WeakParent]()
 	{
-		ListBox->ClearChildren();
+		const TSharedPtr<SVerticalBox> List = WeakList.Pin();
+		if (!List.IsValid())
+		{
+			return;
+		}
+		List->ClearChildren();
 		const TSharedPtr<FJsonObject> Result = KuraPython::Call(TEXT("list_archive()"));
 		const TArray<TSharedPtr<FJsonValue>>* Batches = nullptr;
 		if (!Result.IsValid() || !Result->TryGetArrayField(TEXT("batches"), Batches))
@@ -2028,7 +2102,7 @@ void KuraActions::RunArchiveFlow(TSharedPtr<const SWidget> ModalParent)
 		}
 		if (Batches->Num() == 0)
 		{
-			ListBox->AddSlot().AutoHeight().Padding(0.f, 12.f).HAlign(HAlign_Center)
+			List->AddSlot().AutoHeight().Padding(0.f, 12.f).HAlign(HAlign_Center)
 			[
 				SNew(STextBlock)
 				.Text(LOCTEXT("ArchiveEmpty",
@@ -2072,7 +2146,7 @@ void KuraActions::RunArchiveFlow(TSharedPtr<const SWidget> ModalParent)
 					FText::AsNumber(Entries.Num()),
 					FText::FromString(FormatBytes(Bytes)));
 
-			ListBox->AddSlot().AutoHeight().Padding(0.f, 2.f)
+			List->AddSlot().AutoHeight().Padding(0.f, 2.f)
 			[
 				SNew(SBorder)
 				.BorderImage(FAppStyle::GetBrush("ToolPanel.DarkGroupBorder"))
@@ -2103,8 +2177,9 @@ void KuraActions::RunArchiveFlow(TSharedPtr<const SWidget> ModalParent)
 						.Text(LOCTEXT("BatchRestore", "Restore"))
 						.ToolTipText(LOCTEXT("BatchRestoreTip",
 							"Move this batch back into the library. Entries whose path is already taken stay archived and are reported."))
-						.OnClicked_Lambda([Name, Rebuild, ModalParent]()
+						.OnClicked_Lambda([Name, WeakRebuild, WeakParent]()
 						{
+							const TSharedPtr<const SWidget> Owner = WeakParent.Pin();
 							const TSharedPtr<FJsonObject> R = KuraPython::Call(FString::Printf(
 								TEXT("restore_archive('%s')"), *KuraPython::EscapePyStr(Name)));
 							bool bOk = false;
@@ -2115,7 +2190,7 @@ void KuraActions::RunArchiveFlow(TSharedPtr<const SWidget> ModalParent)
 							if (!bOk)
 							{
 								KuraActions::ShowErrorsDialog(LOCTEXT("RestoreFailedTitle", "Kura - Restore Failed"),
-									ErrorsFromResult(R), ModalParent);
+									ErrorsFromResult(R), Owner);
 							}
 							else
 							{
@@ -2131,7 +2206,7 @@ void KuraActions::RunArchiveFlow(TSharedPtr<const SWidget> ModalParent)
 										Lines.Add(TEXT("    ") + B->AsString());
 									}
 									KuraActions::ShowErrorsDialog(
-										LOCTEXT("RestorePartialTitle", "Kura - Restore Partially Blocked"), Lines, ModalParent);
+										LOCTEXT("RestorePartialTitle", "Kura - Restore Partially Blocked"), Lines, Owner);
 								}
 								else
 								{
@@ -2141,7 +2216,10 @@ void KuraActions::RunArchiveFlow(TSharedPtr<const SWidget> ModalParent)
 								}
 								KuraActions::OnLibraryChanged().Broadcast();
 							}
-							(*Rebuild)();
+							if (const TSharedPtr<TFunction<void()>> Again = WeakRebuild.Pin())
+							{
+								(*Again)();
+							}
 							return FReply::Handled();
 						})
 					]
@@ -2150,7 +2228,7 @@ void KuraActions::RunArchiveFlow(TSharedPtr<const SWidget> ModalParent)
 						SNew(SButton)
 						.Text(LOCTEXT("BatchDelete", "Delete"))
 						.ToolTipText(LOCTEXT("BatchDeleteTip", "Permanently delete this batch. Cannot be undone."))
-						.OnClicked_Lambda([Name, Entries, Bytes, Rebuild]()
+						.OnClicked_Lambda([Name, Entries, Bytes, WeakRebuild]()
 						{
 							const EAppReturnType::Type Answer = FMessageDialog::Open(EAppMsgType::YesNo,
 								FText::Format(LOCTEXT("BatchDeleteAsk",
@@ -2170,7 +2248,10 @@ void KuraActions::RunArchiveFlow(TSharedPtr<const SWidget> ModalParent)
 								KuraActions::Notify(bOk, bOk
 									? LOCTEXT("BatchDeleted", "Kura: archive batch deleted")
 									: LOCTEXT("BatchDeleteFailed", "Kura: could not delete the batch - see Output Log"));
-								(*Rebuild)();
+								if (const TSharedPtr<TFunction<void()>> Again = WeakRebuild.Pin())
+								{
+									(*Again)();
+								}
 							}
 							return FReply::Handled();
 						})
@@ -2203,7 +2284,7 @@ void KuraActions::RunArchiveFlow(TSharedPtr<const SWidget> ModalParent)
 					SNew(SButton)
 					.Text(LOCTEXT("ArchiveClearAll", "Clear All"))
 					.ToolTipText(LOCTEXT("ArchiveClearAllTip", "Permanently delete every archived batch. Cannot be undone."))
-					.OnClicked_Lambda([Rebuild]()
+					.OnClicked_Lambda([WeakRebuild]()
 					{
 						const EAppReturnType::Type Answer = FMessageDialog::Open(EAppMsgType::YesNo,
 							LOCTEXT("ArchiveClearAsk",
@@ -2225,7 +2306,10 @@ void KuraActions::RunArchiveFlow(TSharedPtr<const SWidget> ModalParent)
 								? FText::Format(LOCTEXT("ArchiveCleared", "Kura: archive cleared ({0} freed)"),
 									FText::FromString(FormatBytes(Freed)))
 								: LOCTEXT("ArchiveClearFailed", "Kura: could not clear the archive - see Output Log"));
-							(*Rebuild)();
+							if (const TSharedPtr<TFunction<void()>> Again = WeakRebuild.Pin())
+							{
+								(*Again)();
+							}
 						}
 						return FReply::Handled();
 					})
@@ -2362,12 +2446,16 @@ namespace
 			/*BatchTags*/ nullptr,
 			Picker,
 			ModalParent,
-			[ModalParent, PathArg, Force, Chosen = Picker.Selected](const TMap<FString, FString>& Decisions)
+			[ModalParent, PathArg, Force, Chosen = Picker.Selected,
+				Binding = PreviewBinding(Preview)](const TMap<FString, FString>& Decisions)
 			{
+				// Bound to this preview (FIX-023 review 02); an empty binding is
+				// refused by the bridge, never committed unchecked.
 				const TSharedPtr<FJsonObject> Result = KuraPython::Call(FString::Printf(
-					TEXT("package_commit('%s', '%s', %s, '%s')"), *PathArg,
+					TEXT("package_commit('%s', '%s', %s, '%s', '%s')"), *PathArg,
 					*KuraPython::EscapePyStr(KuraPython::ToJsonObject(Decisions)), *Force,
-					*KuraPython::EscapePyStr(*Chosen)));
+					*KuraPython::EscapePyStr(*Chosen),
+					*KuraPython::EscapePyStr(Binding)));
 				bool bCommitOk = false;
 				if (Result.IsValid())
 				{
@@ -2499,9 +2587,20 @@ void KuraActions::RunRescanFlow(TSharedPtr<const SWidget> ModalParent)
 		Notify(false, LOCTEXT("PyFailed", "Kura: Python call failed - see Output Log"));
 		return;
 	}
-	TArray<FString> Lines;
+	// A failed Verify must never read as a clean one (FIX-023 review 12): the
+	// report fields are missing then, which used to print "0 entries indexed"
+	// and "No drift detected.".
+	bool bOk = false;
 	double Entries = 0.0;
-	Result->TryGetNumberField(TEXT("entries"), Entries);
+	Result->TryGetBoolField(TEXT("ok"), bOk);
+	if (!bOk || !Result->TryGetNumberField(TEXT("entries"), Entries))
+	{
+		ShowErrorsDialog(LOCTEXT("RescanFailedTitle", "Kura - Verify Library failed"),
+			ErrorsFromResult(Result), ModalParent);
+		OnLibraryChanged().Broadcast();
+		return;
+	}
+	TArray<FString> Lines;
 	Lines.Add(FString::Printf(TEXT("%d entr%s indexed"), (int32)Entries, (int32)Entries == 1 ? TEXT("y") : TEXT("ies")));
 	const auto AddList = [&Result, &Lines](const TCHAR* Field, const TCHAR* Label)
 	{
@@ -2516,7 +2615,7 @@ void KuraActions::RunRescanFlow(TSharedPtr<const SWidget> ModalParent)
 		}
 	};
 	AddList(TEXT("unreadable"),
-		TEXT("Damaged metadata - hidden from the panel; send the asset to Kura again or restore the .json from a backup"));
+		TEXT("Damaged metadata - hidden from the panel; restore each .json from a backup of the library, then Verify again (re-sending cannot repair it)"));
 	AddList(TEXT("unregistered"), TEXT("Files without meta"));
 	AddList(TEXT("missing"), TEXT("Meta without file"));
 	AddList(TEXT("modified"), TEXT("Externally modified"));

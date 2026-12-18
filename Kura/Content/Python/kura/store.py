@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import shutil
+import tempfile
 
 from . import config
 
@@ -88,7 +89,27 @@ def placement_error(package):
     if not package.startswith(config.LIB_PREFIX + "/"):
         return "%s: not under %s (move it there in the Content Browser)" % (
             package, config.LIB_PREFIX)
+    if reserved_path(package):
+        return ("%s: its metadata would replace Kura's own %s at the top of "
+                "the library's Meta folder - move it into a subfolder"
+                % (package, reserved_path(package)))
     return None
+
+
+def reserved_path(package):
+    """The reserved Meta-root file a package's meta would land on, or "".
+
+    Only the top level clashes (an asset named "collections" deeper down is
+    fine, 2026-08-23); compared case-insensitively because Windows maps
+    "Collections.json" onto the same file (FIX-023 review 15)."""
+    rel = str(package)[len(config.LIB_PREFIX) + 1:]
+    if "/" in rel:
+        return ""
+    name = (rel + ".json").lower()
+    for reserved in config.RESERVED_META_FILES:
+        if reserved.lower() == name:
+            return reserved
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -114,6 +135,47 @@ def sha256_of(path):
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+STALE_MESSAGE = ("Something changed since the preview was shown (a file, a "
+                 "version, a root flag or the set of entries involved) - "
+                 "nothing was changed. Run the preview again and confirm what "
+                 "it shows now.")
+
+
+def binding_of(operation, options, rows):
+    """Opaque fingerprint of what a preview showed (FIX-023 review 02): the
+    operation, its options and one row per member with every version that a
+    decision depends on. A commit handed it back re-derives its own and
+    refuses on any difference."""
+    # The library is part of what was shown (FIX-023 review 01): a binding
+    # taken in one library never matches in another.
+    payload = json.dumps([list(config.library_identity()), operation,
+                          options, sorted(rows, key=str)],
+                         sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def stage_copy(src, final):
+    """Copy src next to `final` under a private, unique staging name (created
+    exclusively, so never another operation's file). Returns the temp path;
+    a failure removes only what this call created (review 05)."""
+    folder, base = os.path.split(final)
+    fd, tmp = tempfile.mkstemp(prefix=base + ".", suffix=".kura-staging",
+                               dir=folder)
+    try:
+        with os.fdopen(fd, "wb") as out, open(src, "rb") as f:
+            shutil.copyfileobj(f, out, 1 << 20)
+            out.flush()
+            os.fsync(out.fileno())
+        shutil.copystat(src, tmp)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return tmp
 
 
 def new_meta(package, cls, sha256, size, engine_version, source_project,
@@ -196,11 +258,18 @@ def load_meta(package):
     # Parseable but unusable counts as damaged too (review 07): refusing here
     # stops every write and import at the read, before anything is changed.
     problem = "not valid JSON" if meta is None else meta_shape_error(meta)
+    if not problem and meta["package"] != str(package):
+        # Every write derives its file from meta["package"]: a meta naming
+        # another package (or the same one in different case, which Windows
+        # opened here anyway) would overwrite that entry (FIX-023 review 09).
+        problem = ('its "package" is %s, which does not match the file'
+                   % meta["package"])
     if problem:
         raise RuntimeError(
             "The metadata file for %s is damaged and cannot be read (%s): %s "
-            "- run Verify Library to list damaged entries, then send the "
-            "asset to Kura again or restore the file from a backup."
+            "- nothing was changed. Restore this .json from a backup of the "
+            "library (Send to Kura cannot repair it: it refuses damaged "
+            "entries too), then run Verify Library."
             % (package, problem, path))
     return meta
 
@@ -254,7 +323,9 @@ def meta_shape_error(meta):
     return None
 
 
-def save_meta(meta):
+def save_meta(meta, replace=True):
+    """replace=False: fail with FileExistsError rather than replace an
+    existing meta (Move Folder's destination)."""
     # Last line of defence for SPEC 5.6: the callers that can produce a decent
     # batch-level message check first (ingest.analyze, manage._require_meta,
     # pack.preview), this catches whatever they miss.
@@ -268,8 +339,35 @@ def save_meta(meta):
                            % (meta.get("package", "<unknown>"), shape_error))
     path = meta_file(meta["package"])
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(meta, f, ensure_ascii=False, indent=2)
+    write_json_atomic(path, meta, replace)
+
+
+def write_json_atomic(path, data, replace=True):
+    """Write JSON beside `path` under a unique name, fsync it, then swap it in.
+
+    Opening the real file for "w" truncated it first, so a full disk mid-dump
+    left "{" where the entry's tags, notes and root flag had been (FIX-023
+    review 08). The same pattern catalog.save() uses: the old file stays byte
+    for byte until the new one is complete, and a failure removes only the
+    temporary file this call created."""
+    folder, base = os.path.split(path)
+    fd, tmp = tempfile.mkstemp(prefix=base + ".", suffix=".kura-staging",
+                               dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        if replace:
+            os.replace(tmp, path)
+        else:
+            rename_no_replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def exists(package):
@@ -355,24 +453,39 @@ def iter_metas(unreadable=None):
     meta file with exactly that name, and skipping it by name anywhere would
     drop that entry from the index without a word (2026-08-23)."""
     top = os.path.normpath(config.META_DIR)
-    for dirpath, _dirs, files in os.walk(config.META_DIR):
+
+    def refuse(error):
+        # A folder that cannot be listed hides every entry in it, so it is
+        # not a skip: the rebuild rolls back and Verify says so (FIX-023
+        # review 07). os.walk's default silently went on without it. A Meta
+        # folder that does not exist at all is an empty library, as before.
+        if isinstance(error, FileNotFoundError) and \
+                os.path.normpath(error.filename or "") == top:
+            return
+        raise error
+
+    for dirpath, _dirs, files in os.walk(config.META_DIR, onerror=refuse):
         at_top = os.path.normpath(dirpath) == top
         for name in sorted(files):
             if not name.endswith(".json"):
                 continue
-            if at_top and name in config.RESERVED_META_FILES:
-                continue
+            if at_top and name.lower() in {
+                    r.lower() for r in config.RESERVED_META_FILES}:
+                continue  # any case: Windows reads it as the same file
             full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, config.META_DIR)
+            rel = rel[:-len(".json")].replace(os.sep, "/")
             try:
                 with open(full, encoding="utf-8") as f:
                     meta = json.load(f)
             except ValueError:  # JSONDecodeError / UnicodeDecodeError
                 meta = None
-            if not _is_entry_meta(meta):
+            # The package has to be the file's own path, exactly: one naming
+            # another entry (or itself in other case) would let the index
+            # hold two spellings of one identity (review 09).
+            if not _is_entry_meta(meta) or meta["package"] != package_of(rel):
                 if unreadable is not None:
-                    rel = os.path.relpath(full, config.META_DIR)
-                    unreadable.append(
-                        rel[:-len(".json")].replace(os.sep, "/"))
+                    unreadable.append(rel)
                 continue
             yield meta
 

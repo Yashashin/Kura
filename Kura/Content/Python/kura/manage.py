@@ -10,22 +10,31 @@ import tempfile
 from . import catalog, config, library, store
 
 
+def _save_and_index(meta):
+    # Meta then index under one pending mark (FIX-023 review 06): a failed
+    # index update must not leave a root flag the graph does not know about.
+    with library.pending_write():
+        store.save_meta(meta)
+        library.update_entry(meta)
+
+
+@library.locked
 def set_tags(package, tags):
     meta = _require_meta(package)
     meta["tags"] = sorted({str(t).strip() for t in tags if str(t).strip()})
-    store.save_meta(meta)
-    library.update_entry(meta)
+    _save_and_index(meta)
     return meta
 
 
+@library.locked
 def set_notes(package, notes):
     meta = _require_meta(package)
     meta["notes"] = str(notes)
-    store.save_meta(meta)
-    library.update_entry(meta)
+    _save_and_index(meta)
     return meta
 
 
+@library.locked
 def set_root(package, is_root):
     """Flip an entry's is_root flag (SPEC 3). Root entries show in the default
     browse view; dependencies (is_root False) only surface with Show
@@ -33,11 +42,11 @@ def set_root(package, is_root):
     Pure meta edit - never touches the tree file."""
     meta = _require_meta(package)
     meta["is_root"] = bool(is_root)
-    store.save_meta(meta)
-    library.update_entry(meta)
+    _save_and_index(meta)
     return meta
 
 
+@library.locked
 def set_roots(packages, is_root):
     """set_root() for a multi-selection. Every entry is checked before the
     first write, so an unknown or newer-Kura entry (SPEC 5.6) refuses the
@@ -45,13 +54,14 @@ def set_roots(packages, is_root):
     in one transaction (2026-11-04)."""
     metas = [_require_meta(pkg) for pkg in packages]
     touched = []
-    try:
-        for meta in metas:
-            meta["is_root"] = bool(is_root)
-            store.save_meta(meta)
-            touched.append(meta)
-    finally:
-        library.update_entries(touched)
+    with library.pending_write():
+        try:
+            for meta in metas:
+                meta["is_root"] = bool(is_root)
+                store.save_meta(meta)
+                touched.append(meta)
+        finally:
+            library.update_entries(touched)
     return {"count": len(packages)}
 
 
@@ -78,9 +88,32 @@ def delete_preview(packages):
     targets = list(dict.fromkeys(str(p) for p in packages))
     for pkg in targets:
         _require_meta(pkg)
-    return library.deletable_closure(targets)
+    verdict = library.deletable_closure(targets)
+    verdict["binding"] = _delete_binding(targets, verdict)
+    return verdict
 
 
+def _delete_binding(targets, verdict):
+    # Explicit targets and the automatic clean-up offered with them are bound
+    # separately: an entry made a root, or newly referenced, after the
+    # preview changes "unused_deps" and with it the binding (review 02).
+    # Versions and root flags too (B review 1): an entry replaced by a new
+    # version under the same name and graph is not what the user confirmed.
+    involved = set(targets) | set(verdict["deletable"]) | set(
+        verdict["blocked"])
+    versions = []
+    for pkg in sorted(involved):
+        meta = store.load_meta(pkg)
+        versions.append([pkg, meta["sha256"] if meta else None,
+                         bool(meta and meta.get("is_root"))])
+    return store.binding_of("delete", sorted(targets), [
+        ["deletable", verdict["deletable"]],
+        ["unused", verdict["unused_deps"]],
+        ["blocked", sorted(verdict["blocked"].items())],
+        ["versions", versions]])
+
+
+@library.locked
 def delete_entry(package, batch_dir=None):
     """Archive an entry (F4). Blocked while anything still references it.
 
@@ -88,16 +121,20 @@ def delete_entry(package, batch_dir=None):
     one, so everything deleted in one action restores together."""
     package = str(package)
     _require_meta(package)
+    library.require_complete_graph()
     referrers = library.referrers_of(package)
     if referrers:
         raise RuntimeError(
             "Cannot delete %s - still referenced by: %s" % (package, referrers))
-    batch = store.archive([package], batch_dir)
-    library.remove_entry(package)
+    with library.pending_write():
+        batch = store.archive([package], batch_dir)
+        library.remove_entry(package)
     return {"archived_to": batch}
 
 
-def delete_entries(packages, progress=None):
+@library.locked
+def delete_entries(packages, progress=None, cleanup=None, binding=None,
+                   previewed=None):
     """Archive several entries (F4; multi-select delete, 2026-07-12).
 
     Entries referenced by other entries in the same batch must go first, so
@@ -117,7 +154,34 @@ def delete_entries(packages, progress=None):
     deletion with the single-entry guard could never start on a cycle - two
     entries referencing only each other each still had a referrer - so the
     preview offered both and the delete archived neither. An entry the batch
-    cannot take is reported the way delete_entry() words it."""
+    cannot take is reported the way delete_entry() words it.
+
+    cleanup / binding (FIX-023 review 02): the unused dependencies the
+    preview offered and the user kept ticked, and the preview's binding.
+    Unlike `packages` (explicit choices), clean-up entries are re-judged:
+    the delete is refused as stale unless the preview would still show the
+    same thing and still offer every one of them. A cleanup list without a
+    binding is checked the same way. previewed: the targets the preview was
+    asked about, when the user unticked some of them (defaults to
+    `packages`)."""
+    cleanup = [str(p) for p in (cleanup or [])]
+    if cleanup or binding is not None:
+        explicit = list(dict.fromkeys(str(p) for p in packages))
+        shown = (list(dict.fromkeys(str(p) for p in previewed))
+                 if previewed is not None else explicit)
+        try:
+            before = delete_preview(shown)
+            verdict = (before if shown == explicit
+                       else delete_preview(explicit))
+        except RuntimeError as e:
+            return {"archived": [], "archived_to": None, "errors": [str(e)]}
+        if ((binding is not None
+             and binding != _delete_binding(shown, before))
+                or not set(explicit) <= set(shown)  # nothing unpreviewed
+                or not set(cleanup) <= set(verdict["unused_deps"])):
+            return {"archived": [], "archived_to": None, "stale": True,
+                    "errors": [store.STALE_MESSAGE]}
+        packages = explicit + [p for p in cleanup if p not in explicit]
     requested = list(dict.fromkeys(str(p) for p in packages))
     total = len(requested)
     errors, valid = {}, []
@@ -137,6 +201,12 @@ def delete_entries(packages, progress=None):
     # the loop after the A that Z uses had already gone, leaving a live Z
     # pointing at a missing A (review 09). The index is only told once a
     # group is entirely in the batch.
+    with library.pending_write():
+        return _archive_groups(verdict, requested, errors, progress)
+
+
+def _archive_groups(verdict, requested, errors, progress):
+    total = len(requested)
     archived, batch, stranded = [], None, False
     for group in verdict["groups"]:
         try:
@@ -153,10 +223,14 @@ def delete_entries(packages, progress=None):
                 batch = e.batch_dir  # what is stuck there restores from it
             continue
         for pkg in group:
-            library.remove_entry(pkg)
             archived.append(pkg)
             if progress is not None:
                 progress(len(archived), total, pkg)
+    # Only the groups that actually reached the batch leave the index, in
+    # one transaction (PERF-024; it was one connection + commit per entry).
+    # A failure here propagates out of pending_write(), whose mark then
+    # stays: the next graph read rebuilds from what is on disk.
+    library.remove_entries(archived)
     if stranded:
         # Files that could not be put back are in the batch, not where the
         # index says - make it say what is actually on disk.
@@ -166,6 +240,7 @@ def delete_entries(packages, progress=None):
             "errors": [errors[p] for p in requested if p in errors]}
 
 
+@library.locked
 def move_folder(src_rel, dst_rel):
     """Move a library folder (F4 level 2): files + meta together.
 
@@ -213,6 +288,7 @@ def move_folder(src_rel, dst_rel):
     if schema_errors:
         raise RuntimeError("\n".join(schema_errors))
 
+    library.require_complete_graph()
     blocked = {}
     for m in moving:
         refs = library.referrers_of(m["package"])
@@ -267,23 +343,16 @@ def move_folder(src_rel, dst_rel):
 
     moved = []
     try:
-        for m in moving:
-            old_pkg = m["package"]
-            new_pkg = store.package_of(
-                dst_rel + "/" + store.rel_path(old_pkg)[len(src_rel) + 1:])
-            for src, dst in ((store.tree_file(old_pkg), store.tree_file(new_pkg)),
-                             (store.meta_file(old_pkg), store.meta_file(new_pkg)),
-                             (store.thumb_file(old_pkg), store.thumb_file(new_pkg))):
-                if os.path.isfile(src):
-                    os.makedirs(os.path.dirname(dst), exist_ok=True)
-                    shutil.move(src, dst)
-            m["package"] = new_pkg
-            store.save_meta(m)
-            store._prune_empty_dirs(os.path.dirname(store.tree_file(old_pkg)),
-                                    config.TREE_DIR)
-            store._prune_empty_dirs(os.path.dirname(store.meta_file(old_pkg)),
-                                    config.META_DIR)
-            moved.append(new_pkg)
+        with library.pending_write():
+            for m in moving:
+                old_pkg = m["package"]
+                new_pkg = store.package_of(
+                    dst_rel + "/" + store.rel_path(old_pkg)[len(src_rel) + 1:])
+                _move_entry(m, old_pkg, new_pkg)
+                moved.append(new_pkg)
+            # Inside the mark: it may only clear once the index shows the
+            # move (revision 1 - it used to clear before this rebuild).
+            library.rebuild_index()
     except OSError as e:
         # Entry-by-entry moves, so a locked file or a permission error can stop
         # halfway. Nothing is lost - both halves are real entries - but the
@@ -294,8 +363,47 @@ def move_folder(src_rel, dst_rel):
             "split between %s and %s; move the remaining entries by hand (or "
             "the moved ones back), then run Verify Library."
             % (len(moved), len(moving), e, src_rel, dst_rel))
-    library.rebuild_index()
     return {"moved": moved}
+
+
+def _move_entry(meta, old_pkg, new_pkg):
+    """Move one entry whole or not at all (FIX-023 review 13).
+
+    The new meta is written first (under the new path, so its package always
+    names its own file), then the asset and thumbnail are renamed without
+    replacing anything, and the old meta goes last. Any failure undoes what
+    this entry had done - each entry is either at the old path or the new."""
+    new_meta = dict(meta, package=new_pkg)
+    os.makedirs(os.path.dirname(store.meta_file(new_pkg)), exist_ok=True)
+    # Placed with a no-replace rename: a meta appearing there in the meantime
+    # fails this entry instead of being overwritten (revision 1).
+    store.save_meta(new_meta, replace=False)
+    done = []
+    try:
+        for src, dst in ((store.tree_file(old_pkg), store.tree_file(new_pkg)),
+                         (store.thumb_file(old_pkg), store.thumb_file(new_pkg))):
+            if os.path.isfile(src):
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                store._move_file(src, dst)
+                done.append((src, dst))
+        os.remove(store.meta_file(old_pkg))
+    except OSError:
+        for src, dst in reversed(done):
+            try:
+                store._move_file(dst, src)
+            except OSError:
+                pass  # left at the new path; the error names the folders
+        if all(os.path.isfile(src) for src, _dst in done) or not done:
+            _remove_quietly([store.meta_file(new_pkg)])
+        store._prune_empty_dirs(os.path.dirname(store.tree_file(new_pkg)),
+                                config.TREE_DIR)
+        store._prune_empty_dirs(os.path.dirname(store.meta_file(new_pkg)),
+                                config.META_DIR)
+        raise
+    store._prune_empty_dirs(os.path.dirname(store.tree_file(old_pkg)),
+                            config.TREE_DIR)
+    store._prune_empty_dirs(os.path.dirname(store.meta_file(old_pkg)),
+                            config.META_DIR)
 
 
 def rename_folder(src_rel, new_name):
@@ -316,6 +424,7 @@ def rename_folder(src_rel, new_name):
     return move_folder(src_rel, "%s/%s" % (parent, new_name) if parent else new_name)
 
 
+@library.locked
 def rescan(progress=None):
     """Full reconciliation (F4): report drift between disk and Meta, then
     rebuild the index. A rescue tool: it reports what it finds and repairs
@@ -328,18 +437,48 @@ def rescan(progress=None):
     supplies one; this module stays unreal-free)."""
     store.require_library_root()
     tree_rels, meta_rels = set(), set()
-    for dirpath, _dirs, files in os.walk(config.TREE_DIR):
+
+    def refuse(error):
+        # An unlistable Content folder would report its entries as "meta
+        # without file" - fail closed instead (revision 1).
+        if isinstance(error, FileNotFoundError) and os.path.normpath(
+                error.filename or "") == os.path.normpath(config.TREE_DIR):
+            return
+        raise error
+
+    for dirpath, _dirs, files in os.walk(config.TREE_DIR, onerror=refuse):
         for name in files:
             if name.endswith(".uasset"):
                 full = os.path.join(dirpath, name)
                 rel = os.path.relpath(full, config.TREE_DIR)
                 tree_rels.add(rel[:-len(".uasset")].replace(os.sep, "/"))
+    # Hash first, read the metadata after (PERF-024 review): the hash pass is
+    # the long part, and a meta read before it could be hand-edited during
+    # it - the prune would then write the old copy back and the index would
+    # lose an edge it has. Every asset file that has a meta is hashed in
+    # full here, once; the digests are compared after the walk.
+    to_hash = [rel for rel in sorted(tree_rels)
+               if os.path.lexists(store.meta_file(store.package_of(rel)))]
+    digests = {}
+    for idx, rel in enumerate(to_hash, 1):
+        package = store.package_of(rel)
+        if progress is not None:
+            progress(idx, len(to_hash), package)
+        digests[rel] = store.sha256_of(store.tree_file(package))
+
+    # The one Meta walk of this Verify (PERF-024): the report, the collection
+    # pruning and the index rebuild all use it - they used to walk the mirror
+    # three times. Taken under the writer lock (@library.locked), so no Kura
+    # writer changes a meta in between; pruning re-checks each meta it
+    # writes against the disk (catalog.prune_unknown).
     metas = {}
+    walked = []
     unreadable = []
     for m in store.iter_metas(unreadable):
         rel = store.rel_path(m["package"])
         meta_rels.add(rel)
         metas[rel] = m
+        walked.append(m)
 
     # A file whose meta is damaged HAS a meta - it is reported once, under
     # "unreadable", not a second time as a file without one.
@@ -348,11 +487,12 @@ def rescan(progress=None):
     missing = sorted(metas[r]["package"] for r in meta_rels - tree_rels)
     modified = []
     shared = sorted(tree_rels & meta_rels)
-    for idx, rel in enumerate(shared, 1):
+    for rel in shared:
         m = metas[rel]
-        if progress is not None:
-            progress(idx, len(shared), m["package"])
-        if store.sha256_of(store.tree_file(m["package"])) != m["sha256"]:
+        digest = digests.get(rel)
+        if digest is None:  # its meta appeared after the hash pass
+            digest = store.sha256_of(store.tree_file(m["package"]))
+        if digest != m["sha256"]:
             modified.append(m["package"])
     broken_deps = {}
     for rel in sorted(meta_rels):
@@ -370,18 +510,35 @@ def rescan(progress=None):
     # be read, though: judged against a damaged collections.json every id
     # looks stale, and clearing them would unfile the whole library for good
     # (review 02, 2026-11-21). Then the file is reported and nothing pruned.
+    # A save failing mid-prune (OSError), or a meta found changed since the
+    # walk, still propagates: Verify fails and the index is not rebuilt from
+    # a half-pruned or outdated view. The durable pending mark is written
+    # BEFORE the first prune write and cleared only after the rebuild below
+    # succeeded, so after any failure the next graph read (closure, delete,
+    # move) rebuilds from the metas as they are on disk (PERF-024 review).
+    token = library.mark_pending()
     try:
-        pruned_collections, collections_error = catalog.prune_unknown(), []
-    except catalog.CatalogError as e:
-        pruned_collections, collections_error = [], [str(e)]
+        try:
+            pruned_collections, collections_error = \
+                catalog.prune_unknown(metas=walked), []
+        except catalog.CatalogError as e:
+            pruned_collections, collections_error = [], [str(e)]
+
+        # From the same walk, pruning applied; the damaged list still sets
+        # the incomplete-graph mark, and a corrupt library.db is still
+        # rebuilt beside it and swapped in (library.rebuild_index).
+        count = library.rebuild_index(progress=progress, total=len(meta_rels),
+                                      metas=walked, unreadable=unreadable)
+    except BaseException:
+        library.abandon_pending(token)
+        raise
+    library.end_pending(token)
 
     # Entries a newer Kura wrote (SPEC 5.6): still readable and still indexed,
     # but every write path refuses them. Reported so the reason for those
     # refusals is discoverable from the library itself.
     newer_schema = sorted(m["package"] for m in metas.values()
                           if store.meta_schema_error(m))
-
-    count = library.rebuild_index(progress=progress, total=len(meta_rels))
     return {
         "entries": count,
         "unregistered": unregistered,   # file on disk, no meta
@@ -403,11 +560,14 @@ def rescan(progress=None):
         "unreadable": sorted(store.package_of(r) for r in unreadable),
         # Dependencies nobody references any more - dead weight from deletes
         # done before the cascade existed, or from external edits. Reported
-        # only; Clean Unused Dependencies is what archives them.
-        "orphans": library.deletable_closure([])["unused_deps"],
+        # only; Clean Unused Dependencies is what archives them. Not judged
+        # while a meta is unreadable: it may be the referrer (FIX-023 07).
+        "orphans": ([] if unreadable
+                    else library.deletable_closure([])["unused_deps"]),
     }
 
 
+@library.locked
 def clear_archive():
     return {"freed_bytes": store.clear_archive()}
 
@@ -708,6 +868,7 @@ def _legacy_half_restore(pkg, meta_src):
         return False
 
 
+@library.locked
 def restore_archive(batch):
     """Move a batch's entries back into the library (reverse of store.archive).
 
@@ -729,8 +890,16 @@ def restore_archive(batch):
     earlier attempt recorded as its own - never a slot that merely holds the
     same bytes (review 08). Without a journal, the one interrupted state
     still finished is the move-based version's (before 2026-11-21): asset
-    back, meta in the batch, hashes matching."""
+    back, meta in the batch, hashes matching.
+
+    Runs under the pending-write mark (FIX-023 review 06): entries put back
+    by a restore whose closing rebuild fails still count as referrers."""
     path = _archive_batch_dir(batch)
+    with library.pending_write():
+        return _restore_batch(path)
+
+
+def _restore_batch(path):
     restored, blocked = [], []
     content_root = os.path.join(path, "Content")
     meta_root = os.path.join(path, "Meta")
@@ -800,6 +969,7 @@ def restore_archive(batch):
     return {"restored": restored, "blocked": blocked}
 
 
+@library.locked
 def delete_archive_batch(batch):
     """Permanently delete one _archive batch. Returns freed byte count."""
     path = _archive_batch_dir(batch)

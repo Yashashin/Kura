@@ -14,6 +14,14 @@
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 
+#if PLATFORM_WINDOWS
+#include "Windows/AllowWindowsPlatformTypes.h"
+#include <windows.h>
+#include "Windows/HideWindowsPlatformTypes.h"
+#else
+#include <stdio.h>
+#endif
+
 DEFINE_LOG_CATEGORY_STATIC(LogKura, Log, All);
 
 namespace
@@ -48,6 +56,110 @@ namespace
 				Out.Add(V->AsString());
 			}
 		}
+	}
+
+	/** Replace Path with Text in one step (FIX-023 C review 1): a unique temp
+	 *  file in the same folder, then a rename that replaces the old file
+	 *  atomically - MoveFileExW(REPLACE_EXISTING) on Windows, rename(2)
+	 *  elsewhere. IFileManager::Move(bReplace) deletes the destination
+	 *  first (FileManagerGeneric.cpp, 5.7 / 5.8), which is not atomic. The
+	 *  parent folder is created first (first run). */
+	bool WriteFileAtomically(const FString& Path, const FString& Text)
+	{
+		const FString Dir = FPaths::GetPath(Path);
+		IFileManager::Get().MakeDirectory(*Dir, /*Tree*/ true);
+		const FString Temp = FPaths::CreateTempFilename(*Dir, TEXT("config."), TEXT(".kura-staging"));
+		if (!FFileHelper::SaveStringToFile(Text, *Temp,
+			FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+		{
+			IFileManager::Get().Delete(*Temp, false, false, true);
+			return false;
+		}
+		const FString TempFull = FPaths::ConvertRelativePathToFull(Temp);
+		const FString PathFull = FPaths::ConvertRelativePathToFull(Path);
+	#if PLATFORM_WINDOWS
+		const bool bMoved = ::MoveFileExW(*TempFull, *PathFull,
+			MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+	#else
+		const bool bMoved = ::rename(TCHAR_TO_UTF8(*TempFull), TCHAR_TO_UTF8(*PathFull)) == 0;
+	#endif
+		if (!bMoved)
+		{
+			IFileManager::Get().Delete(*Temp, false, false, true);
+		}
+		return bMoved;
+	}
+
+	/** Mirror of kura/store.py meta_shape_error + the file/package identity
+	 *  check of store.iter_metas (FIX-023 review 20): the panel lists exactly
+	 *  the entries the index holds. */
+	bool IsUsableMeta(const TSharedPtr<FJsonObject>& M, const FString& Prefix,
+		const FString& MetaDir, const FString& File)
+	{
+		static const TCHAR* Required[] = { TEXT("package"), TEXT("class"), TEXT("sha256"),
+			TEXT("engine_version"), TEXT("ingested_at"), TEXT("updated_at") };
+		for (const TCHAR* Key : Required)
+		{
+			FString Value;
+			if (!M->TryGetStringField(Key, Value) || Value.IsEmpty()
+				|| M->Values.FindRef(Key)->Type != EJson::String)
+			{
+				return false;
+			}
+		}
+		const FString Package = M->GetStringField(TEXT("package"));
+		if (!Package.StartsWith(Prefix, ESearchCase::CaseSensitive))
+		{
+			return false;
+		}
+		// The package must be this file's own path, exactly (review 09).
+		FString Rel = File;
+		if (!FPaths::MakePathRelativeTo(Rel, *(MetaDir + TEXT("/"))))
+		{
+			return false;
+		}
+		Rel.ReplaceInline(TEXT("\\"), TEXT("/"));
+		if (!Rel.EndsWith(TEXT(".json"))
+			|| Package.Mid(Prefix.Len()) != Rel.LeftChop(5))
+		{
+			return false;
+		}
+		const TSharedPtr<FJsonValue> Size = M->Values.FindRef(TEXT("size"));
+		if (!Size.IsValid() || Size->Type != EJson::Number
+			|| Size->AsNumber() < 0 || FMath::Frac(Size->AsNumber()) != 0.0)
+		{
+			return false;
+		}
+		for (const TCHAR* Key : { TEXT("source_project"), TEXT("notes") })
+		{
+			const TSharedPtr<FJsonValue> V = M->Values.FindRef(Key);
+			if (V.IsValid() && V->Type != EJson::String)
+			{
+				return false;
+			}
+		}
+		for (const TCHAR* Key : { TEXT("tags"), TEXT("hard_deps"), TEXT("engine_deps"),
+			TEXT("collections"), TEXT("required_plugins") })
+		{
+			const TSharedPtr<FJsonValue> V = M->Values.FindRef(Key);
+			if (!V.IsValid())
+			{
+				continue;
+			}
+			if (V->Type != EJson::Array)
+			{
+				return false;
+			}
+			for (const TSharedPtr<FJsonValue>& Item : V->AsArray())
+			{
+				if (!Item.IsValid() || Item->Type != EJson::String)
+				{
+					return false;
+				}
+			}
+		}
+		const TSharedPtr<FJsonValue> Root = M->Values.FindRef(TEXT("is_root"));
+		return !Root.IsValid() || Root->Type == EJson::Boolean || Root->Type == EJson::Number;
 	}
 
 	/** A meta json with the stat the walk already had to read anyway. */
@@ -195,8 +307,22 @@ bool KuraLibrary::SaveConfig(const TMap<FString, FString>& StringFields,
 	{
 		return false;
 	}
-	TSharedPtr<FJsonObject> Cfg = LoadConfig(); // keep unknown keys intact
-	if (!Cfg.IsValid())
+	// Strict on writes (FIX-023 review 23): a config.json that exists but
+	// cannot be read or parsed is never replaced by one built from scratch -
+	// that would silently drop the library root and every unknown key. Only
+	// a missing file (first run) starts empty.
+	const FString Path = AppData / TEXT("Kura") / TEXT("config.json");
+	TSharedPtr<FJsonObject> Cfg;
+	if (IFileManager::Get().FileExists(*Path))
+	{
+		Cfg = LoadConfig(); // keep unknown keys intact
+		if (!Cfg.IsValid())
+		{
+			UE_LOG(LogKura, Error, TEXT("Kura settings could not be read, not overwritten: %s"), *Path);
+			return false;
+		}
+	}
+	else
 	{
 		Cfg = MakeShared<FJsonObject>();
 	}
@@ -214,9 +340,40 @@ bool KuraLibrary::SaveConfig(const TMap<FString, FString>& StringFields,
 	{
 		return false;
 	}
-	const FString Path = AppData / TEXT("Kura") / TEXT("config.json");
-	return FFileHelper::SaveStringToFile(Out, *Path,
-		FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+	return WriteFileAtomically(Path, Out);
+}
+
+bool KuraLibrary::ReadConfigText(FString& OutText, bool& bOutExists)
+{
+	const FString Path = GetConfigFilePath();
+	bOutExists = !Path.IsEmpty() && IFileManager::Get().FileExists(*Path);
+	OutText.Reset();
+	return !bOutExists || FFileHelper::LoadFileToString(OutText, *Path);
+}
+
+bool KuraLibrary::RestoreConfigText(const FString& Text, bool bExisted)
+{
+	const FString Path = GetConfigFilePath();
+	if (Path.IsEmpty())
+	{
+		return false;
+	}
+	if (!bExisted)
+	{
+		return IFileManager::Get().Delete(*Path, false, false, true);
+	}
+	return WriteFileAtomically(Path, Text);
+}
+
+bool KuraLibrary::ValidateLibraryRoot(const FString& Root, FString& OutError)
+{
+	// One rule for both settings flows (first-run dialog and Settings).
+	if (Root.IsEmpty() || FPaths::IsRelative(Root))
+	{
+		OutError = TEXT("The library folder must be an absolute path (e.g. D:\\Kura Library).");
+		return false;
+	}
+	return true;
 }
 
 FString KuraLibrary::GetConfigFilePath()
@@ -253,15 +410,16 @@ FString KuraLibrary::GetTreeDir()
 }
 
 TArray<TSharedPtr<FKuraEntry>> KuraLibrary::LoadEntries(
-	const TArray<TSharedPtr<FKuraEntry>>* Previous, int32* OutUnreadable)
+	const TArray<TSharedPtr<FKuraEntry>>* Previous, int32* OutUnreadable,
+	const FString& RootOverride, const FString& PrefixOverride)
 {
 	if (OutUnreadable)
 	{
 		*OutUnreadable = 0;
 	}
 	TArray<TSharedPtr<FKuraEntry>> Out;
-	const FString MetaDir = GetLibraryRoot() / TEXT("Meta");
-	const FString Prefix = GetLibPrefix() + TEXT("/");
+	const FString MetaDir = (RootOverride.IsEmpty() ? GetLibraryRoot() : RootOverride) / TEXT("Meta");
+	const FString Prefix = (PrefixOverride.IsEmpty() ? GetLibPrefix() : PrefixOverride) + TEXT("/");
 
 	// One stat-carrying walk instead of a name walk plus an open per file: the
 	// timestamps are what decide whether a file has to be parsed at all.
@@ -293,7 +451,7 @@ TArray<TSharedPtr<FKuraEntry>> KuraLibrary::LoadEntries(
 		// with exactly that name, and skipping it by name anywhere would drop
 		// that entry from the panel without a word (2026-08-23; keep in sync
 		// with config.RESERVED_META_FILES and store.iter_metas).
-		if (FPaths::GetCleanFilename(File) == TEXT("collections.json")
+		if (FPaths::GetCleanFilename(File).Equals(TEXT("collections.json"), ESearchCase::IgnoreCase)
 			&& FPaths::IsSamePath(FPaths::GetPath(File), MetaDir))
 		{
 			continue;
@@ -311,13 +469,18 @@ TArray<TSharedPtr<FKuraEntry>> KuraLibrary::LoadEntries(
 			}
 		}
 		FString Json;
-		if (!FFileHelper::LoadFileToString(Json, *File))
-		{
-			continue;
-		}
 		TSharedPtr<FJsonObject> M;
-		const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Json);
-		if (!FJsonSerializer::Deserialize(Reader, M) || !M.IsValid())
+		// A file that cannot be opened, and one that parses but is not a usable
+		// entry by the same rule as store.meta_shape_error (FIX-023 review 20),
+		// count as damaged too - otherwise the panel and the index disagree.
+		bool bParsed = FFileHelper::LoadFileToString(Json, *File);
+		if (bParsed)
+		{
+			const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Json);
+			bParsed = FJsonSerializer::Deserialize(Reader, M) && M.IsValid()
+				&& IsUsableMeta(M, Prefix, MetaDir, File);
+		}
+		if (!bParsed)
 		{
 			// Truncated by a crash or a full disk. The asset is still in the
 			// library but cannot be shown; counted so the panel can say so

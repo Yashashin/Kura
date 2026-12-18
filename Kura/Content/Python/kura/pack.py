@@ -41,6 +41,9 @@ def _safe_rel(pkg):
     for part in rel.split("/"):
         if part in ("", ".", "..") or "\\" in part or ":" in part:
             raise ValueError("unsafe path component in %s" % pkg)
+    if store.reserved_path(pkg):  # would land on Meta/collections.json
+        raise ValueError("%s maps onto the reserved %s"
+                         % (pkg, store.reserved_path(pkg)))
     return rel
 
 
@@ -186,7 +189,11 @@ def export_package(packages, out_path, name="", description="", author="",
         # so an incompatible package is refused before anything is extracted.
         "engine_version": max((m["engine_version"] for m in metas),
                               key=_version_tuple),
-        "meta_schema_version": config.META_SCHEMA_VERSION,
+        # The highest schema actually inside, never less (review 14): an
+        # entry a newer Kura wrote must not travel labelled as this schema.
+        "meta_schema_version": max(
+            [config.META_SCHEMA_VERSION]
+            + [_schema_of(m) for m in metas]),
         "lib_prefix": config.LIB_PREFIX,
         "entries": [{
             "package": m["package"],
@@ -385,6 +392,9 @@ def preview(pack_path, current_engine=None, force_version=False, progress=None):
 
         names = set(z.namelist())
         items, seen = [], set()
+        rows, needed = [], {}  # binding rows; dep -> entries needing it
+        conflict_refs = {}  # conflict package -> its (later filled) list
+        preflight = []  # errors about the package's own content (review 14)
         entries = manifest.get("entries", [])
         for idx, entry in enumerate(entries, 1):
             if progress is not None:
@@ -405,9 +415,23 @@ def preview(pack_path, current_engine=None, force_version=False, progress=None):
                 errors.append("Package entry outside %s or with an unsafe "
                               "path: %s" % (config.LIB_PREFIX, pkg))
                 continue
+            missing_arc = False
             for arc in (_tree_name(rel), _meta_name(rel)):
                 if arc not in names:
                     errors.append("Package is incomplete: %s is missing" % arc)
+                    missing_arc = True
+            if not missing_arc:
+                # The shipped meta must agree with the manifest and with the
+                # payload's stored size - on every path, force included
+                # (FIX-023 review 14). Old packages always did, so they pass.
+                problem, packed = _packed_meta_problem(
+                    z, rel, entry, manifest)
+                if problem:
+                    errors.append(problem)
+                    preflight.append(problem)
+                    continue
+                for dep in packed.get("hard_deps", []):
+                    needed.setdefault(dep, []).append(pkg)
             try:
                 # Raises for a meta that is there but damaged or cannot be
                 # opened - existing data, never "new" (review 01).
@@ -441,9 +465,27 @@ def preview(pack_path, current_engine=None, force_version=False, progress=None):
             if meta is None:
                 status, referrers = "new", []
             elif meta["sha256"] == entry.get("sha256"):
+                # "Same" is about the meta; the file it describes must hold
+                # those bytes too, or a damaged entry stays damaged and is
+                # reported as fine (review 04).
+                if store.sha256_of(local_file) != meta["sha256"]:
+                    errors.append(
+                        "%s: the library file does not match its metadata "
+                        "(changed or damaged) - run Verify Library and "
+                        "restore or delete the entry, then import again: %s"
+                        % (pkg, local_file))
+                    continue
                 status, referrers = "same", []
             else:
-                status, referrers = "conflict", library.referrers_of(pkg)
+                # Filled in place after the loop, in one lookup for every
+                # conflict (PERF-024); the same list object sits in the
+                # binding row and the item.
+                status, referrers = "conflict", []
+                conflict_refs[pkg] = referrers
+            rows.append([pkg, status, entry.get("sha256"),
+                         meta["sha256"] if meta else None,
+                         bool(meta and meta.get("is_root")),
+                         os.path.lexists(local_file), referrers])
             items.append({
                 "package": pkg,
                 "class": entry.get("class", ""),
@@ -455,9 +497,115 @@ def preview(pack_path, current_engine=None, force_version=False, progress=None):
                 "sha256": entry.get("sha256", ""),
                 "referrers": referrers,
             })
+        # The incoming closure must be whole: every dependency a shipped meta
+        # names is either in the package or already in this library.
+        for dep in sorted(needed):
+            if dep not in seen and not store.exists(dep):
+                problem = (
+                    "%s depends on %s, which is neither in the package nor in "
+                    "this library - the package is incomplete"
+                    % (", ".join(sorted(needed[dep])), dep))
+                errors.append(problem)
+                preflight.append(problem)
         if errors:
-            return {"ok": False, "errors": errors, "manifest": info, "items": []}
-        return {"ok": True, "errors": [], "manifest": info, "items": items}
+            return {"ok": False, "errors": errors, "manifest": info,
+                    "items": [], "preflight": preflight}
+        # Every conflict's referrers in one lookup, before the binding that
+        # includes them (PERF-024).
+        if conflict_refs:
+            for pkg, refs in library.referrers_of_many(conflict_refs).items():
+                conflict_refs[pkg].extend(refs)
+        # Bound to the package's content, not its file stat (B final review):
+        # the manifest, every validated meta and thumbnail byte for byte, and
+        # every member's name / size / CRC - the .uasset payloads themselves
+        # are then hash-checked against the bound manifest while staging.
+        try:
+            digest = _pack_digest(z)
+        except (zipfile.BadZipFile, OSError) as e:  # CRC mismatch on read
+            problem = "The package is corrupted (%s) - re-download it" % e
+            return {"ok": False, "errors": [problem], "manifest": info,
+                    "items": [], "preflight": [problem]}
+        binding = store.binding_of("pack", [bool(force_version), digest],
+                                   rows)
+        return {"ok": True, "errors": [], "manifest": info, "items": items,
+                "binding": binding, "pack_digest": digest}
+
+
+def _pack_digest(z):
+    """Content identity of an open package (see preview). Non-asset members
+    are hashed as they stream (PERF-024) - the same digest as hashing the
+    whole member, without holding an arbitrarily large one in memory. A CRC
+    mismatch still raises at the end of the member's read."""
+    h = hashlib.sha256()
+    for info in sorted(z.infolist(), key=lambda i: i.filename):
+        h.update(("%s\0%d\0%d\n" % (info.filename, info.file_size, info.CRC))
+                 .encode("utf-8"))
+        if not info.filename.endswith(".uasset"):
+            member = hashlib.sha256()
+            with z.open(info) as src:
+                for chunk in iter(lambda: src.read(1 << 20), b""):
+                    member.update(chunk)
+            h.update(member.digest())
+    return h.hexdigest()
+
+
+class _PackChanged(Exception):
+    """The package on disk is no longer the one preview() validated."""
+
+
+def _schema_of(meta):
+    try:
+        return int(float(meta.get("schema_version", 1)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _packed_meta_problem(z, rel, entry, manifest):
+    """(problem or None, packed meta) for one manifest entry (review 14)."""
+    pkg = entry.get("package")
+    try:
+        packed = json.loads(z.read(_meta_name(rel)).decode("utf-8"))
+    except (ValueError, KeyError, zipfile.BadZipFile) as e:
+        return "%s: the meta in the package is unreadable (%s)" % (pkg, e), {}
+    problem = store.meta_shape_error(packed)
+    if problem:
+        return ("%s: the meta in the package is not a usable entry (%s)"
+                % (pkg, problem)), {}
+    schema = _schema_of(packed)
+    if schema > config.META_SCHEMA_VERSION:
+        return ("%s: the meta in the package uses meta schema %d, but this "
+                "Kura writes %d - update Kura to import it"
+                % (pkg, schema, config.META_SCHEMA_VERSION)), packed
+    declared = manifest.get("meta_schema_version")
+    if declared is not None and schema > int(declared):
+        return ("%s: the meta in the package uses meta schema %d, more than "
+                "the package declares - the package and its manifest "
+                "disagree" % (pkg, schema)), packed
+    if packed["sha256"] != entry.get("sha256"):
+        return ("%s: the meta in the package disagrees with the manifest "
+                "about the file's hash" % pkg), packed
+    stored = z.getinfo(_tree_name(rel)).file_size
+    if stored != packed["size"]:
+        return ("%s failed hash verification - the packaged file is %d bytes "
+                "but its metadata says %d; the package is corrupted "
+                "(re-download it)" % (pkg, stored, packed["size"])), packed
+    checks = [("package", packed["package"], pkg),
+              ("size", packed["size"], entry.get("size", packed["size"])),
+              ("class", packed["class"], entry.get("class", packed["class"])),
+              ("is_root", bool(packed.get("is_root")),
+               bool(entry.get("is_root", packed.get("is_root"))))]
+    for field, have, want in checks:
+        if have != want:
+            return ("%s: the package and its manifest disagree about %s "
+                    "(%r vs %r) - the package is damaged or was edited"
+                    % (pkg, field, have, want)), packed
+    if (_version_tuple(packed["engine_version"])
+            > _version_tuple(manifest.get("engine_version"))):
+        return ("%s: saved by engine %s, newer than the package's declared "
+                "engine %s - the package and its manifest disagree"
+                % (pkg, packed["engine_version"],
+                   manifest.get("engine_version"))), packed
+    return None, packed
 
 
 def _cleanup_staged(staged):
@@ -512,6 +660,11 @@ def _stage_meta(z, arc, tmp, pkg, sha256):
     if shape_error:
         raise ValueError("%s: the meta in the package is not a usable entry "
                          "(%s)" % (pkg, shape_error))
+    # What is staged is held to the preflight's rules again (B final
+    # review): a meta this Kura may not write never reaches the library.
+    schema_error = store.meta_schema_error(meta)
+    if schema_error:
+        raise ValueError(schema_error)
     local = store.load_meta(pkg)
     meta["collections"] = list((local or {}).get("collections") or [])
     with open(tmp, "w", encoding="utf-8") as f:
@@ -579,8 +732,9 @@ def _file_imported(packages, choice, block):
     return out
 
 
+@library.locked
 def commit(pack_path, decisions=None, current_engine=None, force_version=False,
-           progress=None, collection=""):
+           progress=None, collection="", binding=None):
     """Import a package into the library (F7 import steps 2-3).
 
     decisions: {package: "update" | "keep"} for every conflict item.
@@ -603,8 +757,19 @@ def commit(pack_path, decisions=None, current_engine=None, force_version=False,
     p = preview(pack_path, current_engine=current_engine,
                 force_version=force_version)
     if not p["ok"]:
-        return {"ok": False, "errors": p["errors"],
+        # Problems with the package's own content are caught by the preflight
+        # before anything is staged - say so, first (B final review).
+        pre = p.get("preflight") or []
+        errors = (["Package staging failed at preflight - the library was "
+                   "not modified: %s" % e for e in pre]
+                  + [e for e in p["errors"] if e not in pre])
+        return {"ok": False, "errors": errors,
                 "added": [], "updated": [], "skipped": []}
+    # Decisions were made against the dialog's preview (FIX-023 review 02);
+    # one-shot callers pass no binding.
+    if binding is not None and binding != p["binding"]:
+        return {"ok": False, "stale": True, "added": [], "updated": [],
+                "skipped": [], "errors": [store.STALE_MESSAGE]}
 
     conflicts = [i["package"] for i in p["items"] if i["status"] == "conflict"]
     undecided = [c for c in conflicts
@@ -630,6 +795,10 @@ def commit(pack_path, decisions=None, current_engine=None, force_version=False,
     pack_collections = {}
     try:
         with zipfile.ZipFile(pack_path) as z:
+            # Reopened: it must still be the package preview() validated -
+            # manifest, metas, thumbnails, members (B final review).
+            if _pack_digest(z) != p.get("pack_digest"):
+                raise _PackChanged()
             names = set(z.namelist())
             # Re-read rather than thread it out of preview(): the manifest is
             # a few KB and this zip is open anyway, even when plan is empty.
@@ -658,26 +827,43 @@ def commit(pack_path, decisions=None, current_engine=None, force_version=False,
                 # it behind (2026-11-04; R2 had covered earlier items only).
                 files = []
                 staged.append((item, files))
+                digest, written = hashlib.sha256(), 0
                 for arc, final in ((tree_arc, store.tree_file(pkg)),
                                    (meta_arc, store.meta_file(pkg)),
                                    (_thumb_name(rel), store.thumb_file(pkg))):
                     if arc not in names:
                         continue  # thumbnails are optional
                     os.makedirs(os.path.dirname(final), exist_ok=True)
-                    tmp = final + ".kura-staging"
+                    # A private name, created exclusively: never another
+                    # operation's staging file, and cleanup removes only
+                    # what this import made (FIX-023 review 05).
+                    folder, base = os.path.split(final)
+                    fd, tmp = tempfile.mkstemp(
+                        prefix=base + ".", suffix=".kura-staging", dir=folder)
+                    os.close(fd)
                     files.append((tmp, final))
                     if arc == meta_arc:
                         _stage_meta(z, arc, tmp, pkg, item["sha256"])
-                    else:
-                        with z.open(arc) as src, open(tmp, "wb") as dst:
-                            shutil.copyfileobj(src, dst, 1 << 20)
-                tree_tmp = files[0][0]
-                if store.sha256_of(tree_tmp) != item["sha256"]:
+                        continue
+                    with z.open(arc) as src, open(tmp, "wb") as dst:
+                        for chunk in iter(lambda: src.read(1 << 20), b""):
+                            dst.write(chunk)
+                            if arc == tree_arc:  # hashed as it is written
+                                digest.update(chunk)
+                                written += len(chunk)
+                if (digest.hexdigest() != item["sha256"]
+                        or written != z.getinfo(tree_arc).file_size):
                     raise OSError(
                         "%s failed hash verification - the package file is "
                         "corrupted (re-download it), or the library it was "
                         "exported from had unverified changes (run Verify "
                         "Library there and re-export)" % pkg)
+    except _PackChanged:
+        _cleanup_staged(staged)
+        return {"ok": False, "stale": True, "added": [], "updated": [],
+                "skipped": skipped,
+                "errors": ["The package file changed after it was checked - "
+                           "nothing was imported. " + store.STALE_MESSAGE]}
     except Exception as e:  # noqa: BLE001 - staging must always clean up
         # Broader than OSError on purpose: a corrupt meta inside the package
         # raises JSONDecodeError out of _stage_meta, and anything else that
@@ -704,6 +890,15 @@ def commit(pack_path, decisions=None, current_engine=None, force_version=False,
 
     # Commit: archive the old version of each conflict, then rename the
     # staged copies into place (same volume, near-atomic).
+    # Write lock checked and the import marked pending before anything is
+    # published; cleared once the index rows are in (FIX-023 review 06).
+    try:
+        pending = library.begin_pending()
+    except Exception as e:  # noqa: BLE001 - staging must always clean up
+        _cleanup_staged(staged)
+        return {"ok": False, "added": [], "updated": [], "skipped": skipped,
+                "errors": ["Package import stopped before changing the "
+                           "library: %s" % e]}
     added, updated = [], []
     archive_batch = None
     try:
@@ -715,12 +910,26 @@ def commit(pack_path, decisions=None, current_engine=None, force_version=False,
                 slot_error = store.new_slot_error(pkg, item["sha256"])
                 if slot_error:  # taken in the moment since the check above
                     raise OSError(slot_error)
+            # Nothing is ever replaced here (review 05): the slot is empty
+            # (new, or just archived), so a file that appears in between
+            # fails the rename instead of being overwritten. The one thing
+            # already there by design - an identical unregistered asset file
+            # an interrupted import left - stays in place, as does a stray
+            # thumbnail.
             for tmp, final in files:
-                os.replace(tmp, final)
+                if (os.path.lexists(final) and item["status"] == "new"
+                        and final != store.meta_file(pkg)):
+                    if (final == store.tree_file(pkg)
+                            and store.sha256_of(final) != item["sha256"]):
+                        raise OSError(store.unregistered_file_error(pkg))
+                    os.remove(tmp)
+                    continue
+                store.rename_no_replace(tmp, final)
             (updated if item["status"] == "conflict" else added).append(pkg)
     except OSError as e:
         _cleanup_staged(staged[len(added) + len(updated):])
         library.rebuild_index()
+        library.end_pending(pending)  # the rebuild shows what landed
         errors = ["Package import interrupted after %d of %d entr%s: %s"
                   % (len(added) + len(updated), len(staged),
                      "y" if len(staged) == 1 else "ies", e)]
@@ -734,6 +943,7 @@ def commit(pack_path, decisions=None, current_engine=None, force_version=False,
     # meta files just landed on disk, so read back only those; an import never
     # removes an entry, so no row can go stale.
     library.update_entries(store.load_meta(p) for p in added + updated)
+    library.end_pending(pending)
     # Everything that came in OR was already identical, minus what the user
     # chose to Ignore: filing a "same" entry is what makes re-importing a
     # package repair filing done before packages carried any.
